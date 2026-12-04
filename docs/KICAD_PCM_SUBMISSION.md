@@ -2,18 +2,21 @@
 
 This guide covers submitting **Coppr for KiCad** (`com.copprlab.kicad`) to KiCad's official Plugin and Content Manager (PCM) repository at <https://gitlab.com/kicad/addons/metadata>.
 
-## Pre-Submission Checklist (`v1.0.0`)
+## Pre-Submission Checklist (`v1.1.0` & `v1.0.0`)
 
-- [x] Public GitHub release published: <https://github.com/Copprlab/coppr-kicad/releases/tag/v1.0.0>
-- [x] PCM archive uploaded as release asset: `coppr-kicad-1.0.0-pcm.zip`
-- [x] Verified archive checksum & sizes match `pcm-registry/com.copprlab.kicad/metadata.json`:
+- [x] `v1.1.0` PCM archive verified against KiCad 9.0.9 & 10.0.8 (`coppr-kicad-1.1.0-pcm.zip`):
+  - `download_url`: `https://github.com/Copprlab/coppr-kicad/releases/download/v1.1.0/coppr-kicad-1.1.0-pcm.zip`
+  - `download_sha256`: `bb1c6812ce3eeb98d47797ea43cffcf197b6e327a88a07a9662281b67ba6e0b0`
+  - `download_size`: `58492`
+  - `install_size`: `202668`
+- [x] `v1.0.0` Public GitHub release published: <https://github.com/Copprlab/coppr-kicad/releases/tag/v1.0.0> (`coppr-kicad-1.0.0-pcm.zip`):
   - `download_url`: `https://github.com/Copprlab/coppr-kicad/releases/download/v1.0.0/coppr-kicad-1.0.0-pcm.zip`
   - `download_sha256`: `3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb`
   - `download_size`: `50914`
   - `install_size`: `171459`
 - [x] Zero third-party `pip` dependencies (Python stdlib + KiCad's bundled `wx` and `pcbnew` only)
 - [x] Archive `metadata.json` omits `download_*`/`install_size`; registry `metadata.json` includes them
-- [x] 64×64 PNG icon present at `pcm-registry/com.copprlab.kicad/icon.png` (matching `resources/icon.png`)
+- [x] 64×64 PNG official black Coppr mark present at `pcm-registry/com.copprlab.kicad/icon.png` (matching `resources/icon.png`)
 - [x] Validated against official KiCad PCM v1 JSON Schema (`https://go.kicad.org/pcm/schemas/v1`)
 - [x] Verified inside KiCad 9.0.9 and KiCad 10.0.8
 

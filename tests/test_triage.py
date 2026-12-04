@@ -317,19 +317,40 @@ class TriageAndPackagingTests(unittest.TestCase):
         for forbidden in ("download_url", "download_sha256", "download_size", "install_size"):
             self.assertNotIn(forbidden, v_arch)
 
-        # Registry v1.0.0 metadata MUST contain exact verified GitHub release asset details
-        v_reg = reg_meta["versions"][0]
-        self.assertEqual(v_reg["version"], "1.0.0")
-        self.assertEqual(v_reg["status"], "stable")
-        self.assertEqual(v_reg["kicad_version"], "8.0")
+        # Registry metadata MUST contain exact verified GitHub release asset details
+        # Latest (v1.1.0) matches deterministic build_pcm() output
+        v_reg_110 = reg_meta["versions"][0]
+        self.assertEqual(v_reg_110["version"], "1.1.0")
+        self.assertEqual(v_reg_110["status"], "stable")
+        self.assertEqual(v_reg_110["kicad_version"], "8.0")
         self.assertEqual(
-            v_reg["download_url"],
+            v_reg_110["download_url"],
+            "https://github.com/Copprlab/coppr-kicad/releases/download/v1.1.0/coppr-kicad-1.1.0-pcm.zip",
+        )
+        self.assertEqual(
+            v_reg_110["download_sha256"],
+            "bb1c6812ce3eeb98d47797ea43cffcf197b6e327a88a07a9662281b67ba6e0b0",
+        )
+        self.assertRegex(v_reg_110["download_sha256"], r"^[a-f0-9]{64}$")
+        self.assertEqual(v_reg_110["download_size"], 58492)
+        self.assertEqual(v_reg_110["install_size"], 202668)
+
+        # Published v1.0.0 entry preserved intact below v1.1.0
+        v_reg_100 = reg_meta["versions"][1]
+        self.assertEqual(v_reg_100["version"], "1.0.0")
+        self.assertEqual(v_reg_100["status"], "stable")
+        self.assertEqual(v_reg_100["kicad_version"], "8.0")
+        self.assertEqual(
+            v_reg_100["download_url"],
             "https://github.com/Copprlab/coppr-kicad/releases/download/v1.0.0/coppr-kicad-1.0.0-pcm.zip",
         )
-        self.assertEqual(v_reg["download_sha256"], "3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb")
-        self.assertRegex(v_reg["download_sha256"], r"^[a-f0-9]{64}$")
-        self.assertEqual(v_reg["download_size"], 50914)
-        self.assertEqual(v_reg["install_size"], 171459)
+        self.assertEqual(
+            v_reg_100["download_sha256"],
+            "3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb",
+        )
+        self.assertRegex(v_reg_100["download_sha256"], r"^[a-f0-9]{64}$")
+        self.assertEqual(v_reg_100["download_size"], 50914)
+        self.assertEqual(v_reg_100["install_size"], 171459)
 
 
 if __name__ == "__main__":
