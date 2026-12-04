@@ -1,0 +1,613 @@
+"""Pure-stdlib HTTP client for the Coppr Parser & Cloud Catalogue API.
+
+Matches the live routes and schemas of https://api.copprlab.com:
+  - GET  /health
+  - GET  /v1/parts?mpn=<mpn>
+  - POST /v1/search
+  - POST /v1/requirements/validate
+  - POST /v1/jobs (multipart PDF upload or JSON datasheet_url)
+  - GET  /v1/jobs
+  - GET  /v1/jobs/{job_id}
+  - GET  /v1/jobs/{job_id}/live  (with ETag / 304 support)
+  - GET  /v1/jobs/{job_id}/cost
+  - GET  /v1/jobs/{job_id}/result
+  - GET  /v1/jobs/{job_id}/export (zip archive)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config import CopprConfig, validate_api_url
+from .version import CONSOLE_URL, DEFAULT_API_URL, MAX_PDF_BYTES, __version__
+
+_RETRYABLE_STATUSES = frozenset({502, 503, 504})
+_SAFE_FILENAME_RE = re.compile(r'[\r\n"\\]')
+
+
+class CopprApiError(RuntimeError):
+    """Structured error returned by the Coppr API or network transport."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 0,
+        reason: str = "",
+        detail: str = "",
+        retry_after: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.reason = reason
+        self.detail = detail
+        self.retry_after = retry_after
+        self.friendly_message = message
+
+
+def _format_detail(raw_detail: Any) -> str:
+    if raw_detail is None:
+        return ""
+    if isinstance(raw_detail, str):
+        return raw_detail.strip()
+    if isinstance(raw_detail, list):
+        parts: List[str] = []
+        for entry in raw_detail[:5]:
+            if isinstance(entry, dict):
+                loc = ".".join(str(x) for x in entry.get("loc") or [])
+                msg = str(entry.get("msg") or entry)
+                parts.append(f"{loc}: {msg}" if loc else msg)
+            else:
+                parts.append(str(entry))
+        return "; ".join(parts)
+    if isinstance(raw_detail, dict):
+        return json.dumps(raw_detail, sort_keys=True)
+    return str(raw_detail)
+
+
+def _friendly_error(
+    status_code: int,
+    reason: str,
+    detail: str,
+    retry_after: Optional[int],
+) -> str:
+    wait_hint = f" Try again in {retry_after}s." if retry_after else ""
+    if status_code == 401:
+        if reason == "revoked":
+            return (
+                "Your Coppr API key has been revoked. Create a new key at "
+                f"{CONSOLE_URL} and update Settings."
+            )
+        return (
+            "Invalid or missing Coppr API key. Generate a key (cpr_...) at "
+            f"{CONSOLE_URL} and paste it in Settings."
+        )
+    if status_code == 402 or reason == "insufficient_credits":
+        suffix = f" ({detail})" if detail else ""
+        return (
+            f"Insufficient Coppr credits for this parse job{suffix}. "
+            f"Add credits at {CONSOLE_URL}."
+        )
+    if status_code == 403 or reason == "insufficient_scope":
+        return (
+            f"API key lacks the required scope ({detail or 'parts:read or jobs:write'}). "
+            f"Update key scopes at {CONSOLE_URL}."
+        )
+    if status_code == 404:
+        return detail or "Requested part or parse job was not found."
+    if status_code == 409:
+        if reason == "job_not_finished":
+            return f"Parse job is still running ({detail or 'not finished yet'})."
+        if reason == "job_failed":
+            return f"Parse job failed: {detail or 'unknown parser error'}."
+        return detail or "Conflict with current job state."
+    if status_code == 413 or reason == "body_too_large":
+        return "Uploaded file exceeds Coppr's 40 MB datasheet size limit."
+    if status_code == 400:
+        return detail or "Invalid request parameters."
+    if status_code == 422:
+        return f"Invalid parameters: {detail}" if detail else "Invalid request parameters."
+    if status_code == 429:
+        if reason == "quota_jobs":
+            return f"Daily parse job quota reached.{wait_hint}"
+        if reason == "quota_requests":
+            return f"Daily API request quota reached.{wait_hint}"
+        if reason == "service_cap":
+            return f"Coppr daily service parse cap reached.{wait_hint}"
+        if reason == "too_many_bad_keys":
+            return f"Temporarily blocked due to repeated invalid API keys.{wait_hint}"
+        return f"Rate limited by Coppr API.{wait_hint}"
+    if status_code >= 500:
+        extra = f" ({detail})" if detail else ""
+        return f"Coppr service is temporarily unavailable (HTTP {status_code}){extra}.{wait_hint}"
+    return detail or f"Coppr API request failed (HTTP {status_code})."
+
+
+def _encode_multipart(
+    fields: Dict[str, str],
+    file_field: str,
+    filename: str,
+    file_bytes: bytes,
+    content_type: str = "application/pdf",
+) -> Tuple[bytes, str]:
+    boundary = f"----CopprKiCadBoundary{uuid.uuid4().hex}"
+    safe_filename = _SAFE_FILENAME_RE.sub("_", Path(filename).name) or "datasheet.pdf"
+    chunks: List[bytes] = []
+    for name, value in fields.items():
+        if value is None:
+            continue
+        chunks.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+    chunks.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_filename}"\r\n'
+        f"Content-Type: {content_type}\r\n\r\n".encode("utf-8")
+    )
+    chunks.append(file_bytes)
+    chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    body = b"".join(chunks)
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+class CopprApiClient:
+    """Zero-dependency client for the Coppr Parser & Cloud Catalogue API."""
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_API_URL,
+        api_key: str = "",
+        *,
+        timeout_s: float = 30.0,
+        max_retries: int = 2,
+        retry_backoff_s: float = 0.4,
+        ssl_context: Optional[ssl.SSLContext] = None,
+    ) -> None:
+        self.base_url = validate_api_url(base_url)
+        self.api_key = (api_key or "").strip()
+        self.timeout_s = float(timeout_s)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+        self._ssl_context = ssl_context
+
+    @classmethod
+    def from_config(cls, cfg: CopprConfig, **kwargs: Any) -> "CopprApiClient":
+        return cls(
+            base_url=cfg.api_url,
+            api_key=cfg.api_key,
+            timeout_s=cfg.request_timeout_s,
+            **kwargs,
+        )
+
+    def _require_key(self) -> None:
+        if not self.api_key:
+            raise CopprApiError(
+                f"No Coppr API key configured. Get a key at {CONSOLE_URL} and add it in Settings.",
+                status_code=401,
+                reason="invalid",
+                detail="API key is empty",
+            )
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: Optional[Dict[str, Any]] = None,
+        body: Optional[bytes] = None,
+        content_type: Optional[str] = None,
+        accept: str = "application/json",
+        auth: bool = True,
+        extra_headers: Optional[Dict[str, str]] = None,
+        allow_retry: bool = True,
+        allow_304: bool = False,
+        timeout_s: Optional[float] = None,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        if auth:
+            self._require_key()
+
+        url = f"{self.base_url}{path}"
+        if query:
+            pairs = []
+            for key, value in query.items():
+                if value is None:
+                    continue
+                if isinstance(value, bool):
+                    pairs.append((key, "true" if value else "false"))
+                else:
+                    pairs.append((key, str(value)))
+            if pairs:
+                url = f"{url}?{urllib.parse.urlencode(pairs)}"
+
+        headers: Dict[str, str] = {
+            "User-Agent": f"coppr-kicad/{__version__}",
+            "Accept": accept,
+        }
+        if auth and self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if content_type:
+            headers["Content-Type"] = content_type
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        elif method in ("POST", "PUT", "PATCH"):
+            body = b""
+            headers["Content-Length"] = "0"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        attempts = (self.max_retries + 1) if allow_retry else 1
+        effective_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
+        last_error: Optional[CopprApiError] = None
+
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(
+                    req,
+                    timeout=effective_timeout,
+                    context=self._ssl_context,
+                ) as resp:
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    return int(resp.status), resp_headers, resp.read()
+            except urllib.error.HTTPError as exc:
+                status = int(exc.code)
+                resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+                if allow_304 and status == 304:
+                    return 304, resp_headers, b""
+                raw = b""
+                try:
+                    raw = exc.read() or b""
+                except OSError:
+                    pass
+                reason = ""
+                detail = ""
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8", errors="replace"))
+                        if isinstance(parsed, dict):
+                            reason = str(parsed.get("reason") or "")
+                            detail = _format_detail(parsed.get("detail"))
+                        else:
+                            detail = str(parsed)
+                    except ValueError:
+                        detail = raw.decode("utf-8", errors="replace").strip()[:300]
+                retry_after: Optional[int] = None
+                ra_header = resp_headers.get("retry-after", "").strip()
+                if ra_header.isdigit():
+                    retry_after = int(ra_header)
+
+                friendly = _friendly_error(status, reason, detail, retry_after)
+                last_error = CopprApiError(
+                    friendly,
+                    status_code=status,
+                    reason=reason,
+                    detail=detail,
+                    retry_after=retry_after,
+                )
+                if allow_retry and status in _RETRYABLE_STATUSES and attempt + 1 < attempts:
+                    time.sleep(self.retry_backoff_s * (2**attempt))
+                    continue
+                raise last_error from exc
+            except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError) as exc:
+                reason_text = str(getattr(exc, "reason", exc))
+                last_error = CopprApiError(
+                    f"Could not reach Coppr API at {self.base_url}: {reason_text}",
+                    status_code=0,
+                    reason="network_error",
+                    detail=reason_text,
+                )
+                if allow_retry and attempt + 1 < attempts:
+                    time.sleep(self.retry_backoff_s * (2**attempt))
+                    continue
+                raise last_error from exc
+
+        assert last_error is not None
+        raise last_error
+
+    def _request_json(self, method: str, path: str, **kwargs: Any) -> Any:
+        _, _, raw = self._request_raw(method, path, **kwargs)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CopprApiError(
+                f"Coppr API returned invalid JSON from {path}.",
+                status_code=502,
+                reason="invalid_json",
+                detail=str(exc),
+            ) from exc
+
+    # -- Service & Connection Checks ------------------------------------------
+
+    def health(self) -> Dict[str, Any]:
+        """GET /health (unauthenticated)."""
+        return self._request_json("GET", "/health", auth=False)
+
+    def test_connection(self) -> Dict[str, Any]:
+        """Verify server reachability and API key validity without spending credits."""
+        health = self.health()
+        result: Dict[str, Any] = {
+            "ok": True,
+            "api_url": self.base_url,
+            "service_version": health.get("version"),
+            "workers": health.get("workers"),
+            "authenticated": False,
+            "scopes": [],
+            "message": "",
+        }
+        if not self.api_key:
+            result["message"] = (
+                f"Connected to Coppr API v{health.get('version', '?')} (no API key configured)."
+            )
+            return result
+
+        scopes: List[str] = []
+        # Check jobs:write read access (does not create a job or charge credits)
+        try:
+            self.list_jobs(limit=1, include_cost=False)
+            scopes.append("jobs:write")
+        except CopprApiError as exc:
+            if exc.status_code == 401:
+                raise
+            if exc.status_code != 403:
+                # Propagate unexpected server errors
+                if exc.status_code >= 500 or exc.status_code == 0:
+                    raise
+
+        # Check parts:read access via lightweight requirements validation
+        try:
+            self.validate_requirements([])
+            scopes.append("parts:read")
+        except CopprApiError as exc:
+            if exc.status_code == 401:
+                raise
+            if exc.status_code not in (400, 403, 422, 502, 503):
+                raise
+
+        result["authenticated"] = True
+        result["scopes"] = scopes
+        scope_label = ", ".join(scopes) if scopes else "authenticated"
+        result["message"] = (
+            f"Connected to Coppr API v{health.get('version', '?')} ({scope_label})."
+        )
+        return result
+
+    # -- Coppr Cloud Catalogue (/v1/parts, /v1/search, /v1/requirements/validate)
+
+    def get_part(self, mpn: str) -> Dict[str, Any]:
+        """GET /v1/parts?mpn=<mpn>."""
+        needle = (mpn or "").strip()
+        if not needle:
+            raise CopprApiError("Enter an MPN to look up.", status_code=400, reason="bad_request")
+        return self._request_json("GET", "/v1/parts", query={"mpn": needle})
+
+    def search_parts(
+        self,
+        *,
+        category: Optional[str] = None,
+        requirements: Optional[List[Dict[str, Any]]] = None,
+        include_review: bool = False,
+        limit: int = 50,
+    ) -> Dict[str, Any]:
+        """POST /v1/search."""
+        payload = {
+            "category": (category or "").strip() or None,
+            "requirements": list(requirements or []),
+            "include_review": bool(include_review),
+            "limit": max(1, min(int(limit), 200)),
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        return self._request_json(
+            "POST",
+            "/v1/search",
+            body=raw,
+            content_type="application/json",
+            allow_retry=True,
+        )
+
+    def validate_requirements(
+        self,
+        requirements: List[Dict[str, Any]],
+        *,
+        category: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """POST /v1/requirements/validate."""
+        payload = {
+            "requirements": list(requirements),
+            "category": (category or "").strip() or None,
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        return self._request_json(
+            "POST",
+            "/v1/requirements/validate",
+            body=raw,
+            content_type="application/json",
+            allow_retry=True,
+        )
+
+    # -- Parse Jobs (/v1/jobs...) ---------------------------------------------
+
+    def submit_job_url(
+        self,
+        *,
+        datasheet_url: str,
+        manufacturer: str,
+        mpn: str,
+        category: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """POST /v1/jobs with JSON datasheet_url (never auto-retried)."""
+        url = (datasheet_url or "").strip()
+        mfr = (manufacturer or "").strip()
+        part_mpn = (mpn or "").strip()
+        if not mfr or not part_mpn:
+            raise CopprApiError(
+                "Manufacturer and MPN are required.", status_code=400, reason="bad_request"
+            )
+        if not url.startswith(("https://", "http://")):
+            raise CopprApiError(
+                "Datasheet URL must start with https:// (or http://).",
+                status_code=400,
+                reason="bad_request",
+            )
+        payload: Dict[str, Any] = {
+            "datasheet_url": url,
+            "manufacturer": mfr,
+            "mpn": part_mpn,
+        }
+        if category and category.strip():
+            payload["category"] = category.strip()
+        raw = json.dumps(payload).encode("utf-8")
+        return self._request_json(
+            "POST",
+            "/v1/jobs",
+            body=raw,
+            content_type="application/json",
+            allow_retry=False,
+            timeout_s=max(self.timeout_s, 60.0),
+        )
+
+    def submit_job_pdf(
+        self,
+        *,
+        pdf_path: Path,
+        manufacturer: str,
+        mpn: str,
+        category: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """POST /v1/jobs with multipart PDF upload (never auto-retried)."""
+        mfr = (manufacturer or "").strip()
+        part_mpn = (mpn or "").strip()
+        if not mfr or not part_mpn:
+            raise CopprApiError(
+                "Manufacturer and MPN are required.", status_code=400, reason="bad_request"
+            )
+        path = Path(pdf_path)
+        if not path.is_file():
+            raise CopprApiError(
+                f"PDF file not found: {path}", status_code=400, reason="bad_pdf"
+            )
+        size = path.stat().st_size
+        if size <= 0:
+            raise CopprApiError("PDF file is empty.", status_code=400, reason="bad_pdf")
+        if size > MAX_PDF_BYTES:
+            raise CopprApiError(
+                f"PDF is {size / (1024 * 1024):.1f} MB, exceeding Coppr's 40 MB upload limit.",
+                status_code=413,
+                reason="body_too_large",
+            )
+        pdf_bytes = path.read_bytes()
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise CopprApiError(
+                f"{path.name} does not appear to be a valid PDF file (missing %PDF header).",
+                status_code=400,
+                reason="bad_pdf",
+            )
+        fields: Dict[str, str] = {"manufacturer": mfr, "mpn": part_mpn}
+        if category and category.strip():
+            fields["category"] = category.strip()
+        body, content_type = _encode_multipart(
+            fields=fields,
+            file_field="file",
+            filename=path.name,
+            file_bytes=pdf_bytes,
+            content_type="application/pdf",
+        )
+        return self._request_json(
+            "POST",
+            "/v1/jobs",
+            body=body,
+            content_type=content_type,
+            allow_retry=False,
+            timeout_s=max(self.timeout_s, 120.0),
+        )
+
+    def list_jobs(self, *, limit: int = 50, include_cost: bool = True) -> Dict[str, Any]:
+        """GET /v1/jobs."""
+        return self._request_json(
+            "GET",
+            "/v1/jobs",
+            query={"limit": max(1, min(int(limit), 200)), "include_cost": include_cost},
+        )
+
+    def get_job(self, job_id: str, *, include_cost: bool = True) -> Dict[str, Any]:
+        """GET /v1/jobs/{job_id}."""
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        return self._request_json(
+            "GET",
+            f"/v1/jobs/{jid}",
+            query={"include_cost": include_cost},
+        )
+
+    def get_job_live(
+        self,
+        job_id: str,
+        *,
+        etag: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """GET /v1/jobs/{job_id}/live with optional If-None-Match ETag.
+
+        Returns (new_etag, payload) or (etag, None) on HTTP 304 Not Modified.
+        """
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        headers = {"If-None-Match": etag} if etag else None
+        status, resp_headers, raw = self._request_raw(
+            "GET",
+            f"/v1/jobs/{jid}/live",
+            extra_headers=headers,
+            allow_304=True,
+        )
+        new_etag = resp_headers.get("etag") or etag
+        if status == 304:
+            return new_etag, None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CopprApiError(
+                "Invalid JSON received from /live endpoint.",
+                status_code=502,
+                reason="invalid_json",
+                detail=str(exc),
+            ) from exc
+        return new_etag, payload
+
+    def get_job_cost(self, job_id: str) -> Dict[str, Any]:
+        """GET /v1/jobs/{job_id}/cost (model-free parse cost summary)."""
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        return self._request_json("GET", f"/v1/jobs/{jid}/cost")
+
+    def get_job_result(self, job_id: str, *, include_cost: bool = False) -> Dict[str, Any]:
+        """GET /v1/jobs/{job_id}/result."""
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        return self._request_json(
+            "GET",
+            f"/v1/jobs/{jid}/result",
+            query={"include_cost": include_cost},
+        )
+
+    def download_job_export(self, job_id: str) -> bytes:
+        """GET /v1/jobs/{job_id}/export -> raw .zip bytes."""
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        _, _, raw = self._request_raw(
+            "GET",
+            f"/v1/jobs/{jid}/export",
+            accept="application/zip, application/octet-stream, */*",
+            timeout_s=max(self.timeout_s, 120.0),
+        )
+        if len(raw) < 4 or raw[:2] != b"PK":
+            raise CopprApiError(
+                "Export response was not a valid ZIP archive.",
+                status_code=502,
+                reason="invalid_export",
+            )
+        return raw

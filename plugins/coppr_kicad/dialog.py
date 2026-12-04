@@ -1,0 +1,1309 @@
+"""Native wxPython dialog UI for Coppr for KiCad (3 tabs + Settings dialog).
+
+Pure wxPython + stdlib (zero third-party pip dependencies). All network and CLI
+work executes on daemon worker threads with thread-safe wx.CallAfter updates.
+"""
+from __future__ import annotations
+
+import threading
+import webbrowser
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from . import pcb_bridge
+from .api import CopprApiClient, CopprApiError
+from .config import (
+    ConfigError,
+    CopprConfig,
+    load_config,
+    mask_api_key,
+    save_config,
+    validate_api_url,
+    validate_lib_name,
+)
+from .importer import ImportResult, import_cloud_part, import_export_zip
+from .kicad_sym import infer_reference_prefix
+from .triage import (
+    TIER_TITLES,
+    TriageFinding,
+    TriageReport,
+    discover_copper_cli,
+    load_triage_file,
+    run_prefab_triage,
+)
+from .version import CONSOLE_URL, DEFAULT_API_URL, DEFAULT_LIB_NAME, PLUGIN_NAME, WEBSITE_URL, __version__
+
+try:
+    import wx  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - exercised outside KiCad
+    wx = None  # type: ignore[assignment]
+
+
+COMMON_CATEGORIES = [
+    "",
+    "passive.resistor",
+    "passive.capacitor",
+    "passive.inductor",
+    "power.regulator",
+    "semiconductor.mosfet",
+    "semiconductor.diode",
+    "sensor",
+    "mcu",
+    "connector",
+    "integrated_circuit.power_management.converter.buck_regulator",
+]
+
+
+def format_fact_range(fact: Dict[str, Any]) -> str:
+    """Format a Coppr Cloud fact's min/typ/max or value cleanly for display."""
+    if not isinstance(fact, dict):
+        return ""
+    if fact.get("kind") != "quantity":
+        val = fact.get("value")
+        if val is not None:
+            return str(val)
+        return str(fact.get("printed") or "")
+    parts: List[str] = []
+    for label in ("min", "typ", "max"):
+        v = fact.get(label)
+        if v is not None:
+            parts.append(f"{label}={v:g}" if isinstance(v, (int, float)) else f"{label}={v}")
+    unit = str(fact.get("unit") or "").strip()
+    joined = ", ".join(parts) if parts else str(fact.get("printed") or "")
+    return f"{joined} {unit}".strip() if unit and joined else joined
+
+
+def format_cost_summary(cost: Optional[Dict[str, Any]]) -> str:
+    """Format a model-free PublicJobCost dict cleanly for UI display."""
+    if not isinstance(cost, dict):
+        return "-"
+    total = cost.get("total_usd")
+    if total is None:
+        total = cost.get("cost_usd_raw")
+    if total is None:
+        return "-"
+    tag = " (est.)" if cost.get("estimated") else ""
+    breakdown = cost.get("breakdown") if isinstance(cost.get("breakdown"), dict) else {}
+    analysis = breakdown.get("analysis_usd")
+    ocr = breakdown.get("document_ocr_usd")
+    detail = ""
+    if analysis is not None and ocr is not None:
+        detail = f" [analysis ${float(analysis):.4f}, OCR ${float(ocr):.4f}]"
+    return f"${float(total):.4f}{tag}{detail}"
+
+
+def format_job_progress(job: Dict[str, Any]) -> tuple[int, str]:
+    """Return (percent_0_100, status_line) for a JobStatus dict."""
+    status = str(job.get("status") or "unknown")
+    progress = job.get("progress") if isinstance(job.get("progress"), dict) else {}
+    frac = progress.get("fraction")
+    if status == "succeeded":
+        pct = 100
+    elif isinstance(frac, (int, float)):
+        pct = max(0, min(100, int(round(float(frac) * 100))))
+    else:
+        pct = 0
+
+    step = job.get("step") or "-"
+    pages = job.get("pages")
+    eta = progress.get("estimated_seconds_remaining")
+    bits = [f"Status: {status}", f"Step: {step}"]
+    if pages:
+        bits.append(f"Pages: {pages}")
+    if status == "queued" and job.get("queue_position"):
+        bits.append(f"Queue #{job['queue_position']}")
+    if status == "running" and isinstance(eta, (int, float)) and eta > 0:
+        mins, secs = divmod(int(eta), 60)
+        bits.append(f"ETA ~{mins}m{secs:02d}s" if mins else f"ETA ~{secs}s")
+    if status == "failed" and job.get("error"):
+        bits.append(f"Error: {job['error']}")
+    return pct, "  |  ".join(bits)
+
+
+if wx is not None:
+
+    class SettingsDialog(wx.Dialog):
+        """Configuration dialog for API URL, masked API key, library name, and Coppr CLI path."""
+
+        def __init__(self, parent: wx.Window, config: CopprConfig) -> None:
+            super().__init__(
+                parent,
+                title=f"{PLUGIN_NAME} — Settings",
+                style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+                size=(560, 380),
+            )
+            self._config = config
+            self._closed = False
+            self.Bind(wx.EVT_CLOSE, self._on_close)
+
+            panel = wx.Panel(self)
+            root = wx.BoxSizer(wx.VERTICAL)
+
+            grid = wx.FlexGridSizer(cols=2, vgap=10, hgap=10)
+            grid.AddGrowableCol(1, 1)
+
+            # API URL
+            grid.Add(wx.StaticText(panel, label="Coppr API URL:"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._url_ctrl = wx.TextCtrl(panel, value=config.api_url or DEFAULT_API_URL)
+            grid.Add(self._url_ctrl, 1, wx.EXPAND)
+
+            # API Key (masked + show toggle)
+            grid.Add(wx.StaticText(panel, label="API Key (cpr_...):"), 0, wx.ALIGN_CENTER_VERTICAL)
+            key_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._key_masked = wx.TextCtrl(panel, value=config.api_key, style=wx.TE_PASSWORD)
+            self._key_plain = wx.TextCtrl(panel, value=config.api_key)
+            self._key_plain.Hide()
+            self._show_key_cb = wx.CheckBox(panel, label="Show")
+            self._show_key_cb.Bind(wx.EVT_CHECKBOX, self._on_toggle_show_key)
+            key_row.Add(self._key_masked, 1, wx.EXPAND | wx.RIGHT, 6)
+            key_row.Add(self._key_plain, 1, wx.EXPAND | wx.RIGHT, 6)
+            key_row.Add(self._show_key_cb, 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(key_row, 1, wx.EXPAND)
+
+            # Console link helper
+            grid.Add((1, 1), 0)
+            console_row = wx.BoxSizer(wx.HORIZONTAL)
+            get_key_btn = wx.Button(panel, label="Open Coppr Developer Console (copprlab.com/console)")
+            get_key_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(CONSOLE_URL))
+            console_row.Add(get_key_btn, 0)
+            grid.Add(console_row, 0)
+
+            # Project library name
+            grid.Add(wx.StaticText(panel, label="Project Library Name:"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._lib_ctrl = wx.TextCtrl(panel, value=config.default_lib_name or DEFAULT_LIB_NAME)
+            grid.Add(self._lib_ctrl, 1, wx.EXPAND)
+
+            # Optional Coppr CLI path
+            grid.Add(wx.StaticText(panel, label="Coppr CLI Path (optional):"), 0, wx.ALIGN_CENTER_VERTICAL)
+            cli_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._cli_ctrl = wx.TextCtrl(panel, value=config.copper_cli_path)
+            browse_cli_btn = wx.Button(panel, label="Browse...")
+            browse_cli_btn.Bind(wx.EVT_BUTTON, self._on_browse_cli)
+            cli_row.Add(self._cli_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            cli_row.Add(browse_cli_btn, 0)
+            grid.Add(cli_row, 1, wx.EXPAND)
+
+            root.Add(grid, 0, wx.EXPAND | wx.ALL, 12)
+
+            # Security notice
+            note = wx.StaticText(
+                panel,
+                label="Credentials are saved in your user config folder (never inside KiCad project directories).",
+            )
+            root.Add(note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+            # Test connection row
+            test_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._test_btn = wx.Button(panel, label="Test Connection")
+            self._test_btn.Bind(wx.EVT_BUTTON, self._on_test_connection)
+            self._status_lbl = wx.StaticText(panel, label="")
+            test_row.Add(self._test_btn, 0, wx.RIGHT, 10)
+            test_row.Add(self._status_lbl, 1, wx.ALIGN_CENTER_VERTICAL)
+            root.Add(test_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+            root.AddStretchSpacer(1)
+
+            # OK / Cancel
+            btns = wx.StdDialogButtonSizer()
+            save_btn = wx.Button(panel, wx.ID_OK, label="Save")
+            save_btn.Bind(wx.EVT_BUTTON, self._on_save)
+            cancel_btn = wx.Button(panel, wx.ID_CANCEL, label="Cancel")
+            btns.AddButton(save_btn)
+            btns.AddButton(cancel_btn)
+            btns.Realize()
+            root.Add(btns, 0, wx.EXPAND | wx.ALL, 12)
+
+            panel.SetSizer(root)
+            self.CentreOnParent()
+
+        def _on_close(self, event: Any) -> None:
+            self._closed = True
+            event.Skip()
+
+        def _current_api_key(self) -> str:
+            if self._show_key_cb.GetValue():
+                return self._key_plain.GetValue().strip()
+            return self._key_masked.GetValue().strip()
+
+        def _on_toggle_show_key(self, _event: Any) -> None:
+            show = self._show_key_cb.GetValue()
+            if show:
+                self._key_plain.SetValue(self._key_masked.GetValue())
+                self._key_masked.Hide()
+                self._key_plain.Show()
+            else:
+                self._key_masked.SetValue(self._key_plain.GetValue())
+                self._key_plain.Hide()
+                self._key_masked.Show()
+            self._key_masked.GetParent().Layout()
+
+        def _on_browse_cli(self, _event: Any) -> None:
+            with wx.FileDialog(self, "Select Coppr CLI executable", style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST) as dlg:
+                if dlg.ShowModal() == wx.ID_OK:
+                    self._cli_ctrl.SetValue(dlg.GetPath())
+
+        def _build_draft_config(self) -> CopprConfig:
+            return CopprConfig(
+                api_url=validate_api_url(self._url_ctrl.GetValue()),
+                api_key=self._current_api_key(),
+                copper_cli_path=self._cli_ctrl.GetValue().strip(),
+                default_lib_name=validate_lib_name(self._lib_ctrl.GetValue()),
+                request_timeout_s=self._config.request_timeout_s,
+            )
+
+        def _on_test_connection(self, _event: Any) -> None:
+            try:
+                draft = self._build_draft_config()
+            except ConfigError as exc:
+                self._status_lbl.SetLabel(str(exc))
+                return
+            self._test_btn.Disable()
+            self._status_lbl.SetLabel("Testing connection...")
+
+            def worker() -> None:
+                try:
+                    res = CopprApiClient.from_config(draft, max_retries=0).test_connection()
+                    msg = str(res.get("message") or "Connected.")
+                except CopprApiError as exc:
+                    msg = exc.friendly_message
+                except Exception as exc:  # noqa: BLE001
+                    msg = f"Connection test failed: {exc}"
+                wx.CallAfter(self._finish_test, msg)
+
+            threading.Thread(target=worker, daemon=True, name="coppr-test-conn").start()
+
+        def _finish_test(self, message: str) -> None:
+            if self._closed or not self:
+                return
+            self._test_btn.Enable()
+            self._status_lbl.SetLabel(message)
+            self.Layout()
+
+        def _on_save(self, _event: Any) -> None:
+            try:
+                self.updated_config = self._build_draft_config()
+            except ConfigError as exc:
+                wx.MessageBox(str(exc), "Invalid Settings", wx.OK | wx.ICON_WARNING, parent=self)
+                return
+            self._closed = True
+            self.EndModal(wx.ID_OK)
+
+
+    class CopprDialog(wx.Dialog):
+        """Main Coppr for KiCad dialog with Cloud Parts, Parse Datasheet, and Pre-Fab Triage tabs."""
+
+        def __init__(
+            self,
+            parent: Optional[wx.Window],
+            *,
+            board: Any = None,
+            config_path: Optional[Path] = None,
+        ) -> None:
+            super().__init__(
+                parent,
+                title=f"{PLUGIN_NAME} v{__version__}",
+                style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER | wx.MAXIMIZE_BOX,
+                size=(980, 680),
+            )
+            self.SetMinSize((820, 560))
+            self._board = board if board is not None else pcb_bridge.get_active_board()
+            self._config_path = config_path
+            self._config = load_config(config_path)
+            self._closed = False
+
+            # Tab 1 state
+            self._search_results: List[Dict[str, Any]] = []
+            self._selected_part: Optional[Dict[str, Any]] = None
+            self._cloud_import_result: Optional[ImportResult] = None
+
+            # Tab 2 state
+            self._jobs: List[Dict[str, Any]] = []
+            self._selected_job_id: Optional[str] = None
+            self._selected_job: Optional[Dict[str, Any]] = None
+            self._live_etag: Optional[str] = None
+            self._job_import_result: Optional[ImportResult] = None
+            self._poll_timer = wx.Timer(self)
+            self.Bind(wx.EVT_TIMER, self._on_poll_timer, self._poll_timer)
+
+            # Tab 3 state
+            self._triage_report: Optional[TriageReport] = None
+            self._visible_findings: List[TriageFinding] = []
+
+            self.Bind(wx.EVT_CLOSE, self._on_close)
+
+            self._build_ui()
+            self._refresh_header_status()
+            self._refresh_cli_status()
+            self.CentreOnParent()
+
+        # -- Lifecycle & thread-safe helpers ----------------------------------
+
+        def _on_close(self, event: Any) -> None:
+            self._closed = True
+            if self._poll_timer.IsRunning():
+                self._poll_timer.Stop()
+            event.Skip()
+
+        def _safe_ui(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+            def _run() -> None:
+                if self._closed or not self:
+                    return
+                fn(*args, **kwargs)
+
+            wx.CallAfter(_run)
+
+        def _run_async(
+            self,
+            name: str,
+            task: Callable[[], Any],
+            on_success: Callable[[Any], None],
+            on_error: Callable[[Exception], None],
+        ) -> None:
+            def _worker() -> None:
+                try:
+                    value = task()
+                except Exception as exc:  # noqa: BLE001
+                    self._safe_ui(on_error, exc)
+                    return
+                self._safe_ui(on_success, value)
+
+            threading.Thread(target=_worker, daemon=True, name=f"coppr-{name}").start()
+
+        def _api_client(self) -> CopprApiClient:
+            return CopprApiClient.from_config(self._config)
+
+        def _resolve_project_dir(self, prompt_if_missing: bool = True) -> Optional[Path]:
+            proj = pcb_bridge.get_project_dir(self._board)
+            if proj is not None:
+                return proj
+            if not prompt_if_missing:
+                return None
+            with wx.DirDialog(
+                self,
+                "Choose Target KiCad Project Folder",
+                style=wx.DD_DEFAULT_STYLE | wx.DD_DIR_MUST_EXIST,
+            ) as dlg:
+                if dlg.ShowModal() == wx.ID_OK:
+                    return Path(dlg.GetPath())
+            return None
+
+        # -- UI Construction --------------------------------------------------
+
+        def _build_ui(self) -> None:
+            panel = wx.Panel(self)
+            root = wx.BoxSizer(wx.VERTICAL)
+
+            # Header strip
+            header = wx.BoxSizer(wx.HORIZONTAL)
+            title_lbl = wx.StaticText(panel, label=PLUGIN_NAME)
+            font = title_lbl.GetFont()
+            font.MakeBold()
+            font.SetPointSize(font.GetPointSize() + 2)
+            title_lbl.SetFont(font)
+
+            self._project_lbl = wx.StaticText(panel, label="")
+            self._conn_lbl = wx.StaticText(panel, label="")
+            settings_btn = wx.Button(panel, label="Settings...")
+            settings_btn.Bind(wx.EVT_BUTTON, self._on_open_settings)
+            console_btn = wx.Button(panel, label="Console")
+            console_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(CONSOLE_URL))
+
+            header.Add(title_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 14)
+            header.Add(self._project_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            header.Add(self._conn_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            header.Add(console_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            header.Add(settings_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+            root.Add(header, 0, wx.EXPAND | wx.ALL, 10)
+
+            root.Add(wx.StaticLine(panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+
+            # Main 3-tab notebook
+            self._notebook = wx.Notebook(panel)
+            self._notebook.AddPage(self._build_cloud_tab(self._notebook), "Cloud Parts")
+            self._notebook.AddPage(self._build_parse_tab(self._notebook), "Parse Datasheet")
+            self._notebook.AddPage(self._build_triage_tab(self._notebook), "Pre-Fab Triage")
+            root.Add(self._notebook, 1, wx.EXPAND | wx.ALL, 10)
+
+            # Footer status bar + Close button
+            footer = wx.BoxSizer(wx.HORIZONTAL)
+            self._status_bar_lbl = wx.StaticText(panel, label="Ready.")
+            close_btn = wx.Button(panel, wx.ID_CLOSE, label="Close")
+            close_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
+            footer.Add(self._status_bar_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            footer.Add(close_btn, 0)
+            root.Add(footer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            panel.SetSizer(root)
+
+        def _set_status(self, text: str) -> None:
+            self._status_bar_lbl.SetLabel(text)
+
+        def _refresh_header_status(self) -> None:
+            proj = pcb_bridge.get_project_dir(self._board)
+            if proj:
+                self._project_lbl.SetLabel(f"Project: {proj.name}")
+            else:
+                self._project_lbl.SetLabel("Project: none open (will prompt on import)")
+            if self._config.api_key:
+                self._conn_lbl.SetLabel(f"API Key: {mask_api_key(self._config.api_key)}")
+            else:
+                self._conn_lbl.SetLabel("API Key: not configured")
+
+        # -- Tab 1: Cloud Parts -----------------------------------------------
+
+        def _build_cloud_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            sizer = wx.BoxSizer(wx.VERTICAL)
+
+            # Lookup MPN row
+            mpn_row = wx.BoxSizer(wx.HORIZONTAL)
+            mpn_row.Add(wx.StaticText(tab, label="MPN:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            self._mpn_ctrl = wx.TextCtrl(tab, style=wx.TE_PROCESS_ENTER)
+            self._mpn_ctrl.SetHint("e.g. ESP32-S3-WROOM-1, ICM-42688-P, USB4105-GF-A")
+            self._mpn_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_lookup_mpn)
+            self._lookup_btn = wx.Button(tab, label="Lookup MPN")
+            self._lookup_btn.Bind(wx.EVT_BUTTON, self._on_lookup_mpn)
+            mpn_row.Add(self._mpn_ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
+            mpn_row.Add(self._lookup_btn, 0)
+            sizer.Add(mpn_row, 0, wx.EXPAND | wx.ALL, 8)
+
+            # Category search row
+            cat_row = wx.BoxSizer(wx.HORIZONTAL)
+            cat_row.Add(wx.StaticText(tab, label="Category:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            self._cat_combo = wx.ComboBox(tab, choices=COMMON_CATEGORIES, style=wx.CB_DROPDOWN)
+            self._include_review_cb = wx.CheckBox(tab, label="Include needs_review")
+            self._include_review_cb.SetValue(True)
+            self._search_cat_btn = wx.Button(tab, label="Search Category")
+            self._search_cat_btn.Bind(wx.EVT_BUTTON, self._on_search_category)
+            cat_row.Add(self._cat_combo, 1, wx.EXPAND | wx.RIGHT, 8)
+            cat_row.Add(self._include_review_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            cat_row.Add(self._search_cat_btn, 0)
+            sizer.Add(cat_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Results list
+            self._results_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 130))
+            for col_idx, (heading, width) in enumerate([
+                ("MPN", 200),
+                ("Manufacturer", 170),
+                ("Lifecycle", 95),
+                ("Description", 420),
+            ]):
+                self._results_list.InsertColumn(col_idx, heading, width=width)
+            self._results_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_search_result)
+            sizer.Add(self._results_list, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Selected part header + detail tabs
+            self._part_header_lbl = wx.StaticText(tab, label="Look up an MPN or search a category to inspect verified specs and pins.")
+            sizer.Add(self._part_header_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+            detail_nb = wx.Notebook(tab)
+
+            # Sub-tab: Specs
+            specs_panel = wx.Panel(detail_nb)
+            specs_sizer = wx.BoxSizer(wx.VERTICAL)
+            self._specs_list = wx.ListCtrl(specs_panel, style=wx.LC_REPORT)
+            for idx, (heading, width) in enumerate([
+                ("Fact Key", 260),
+                ("Value", 190),
+                ("Status", 110),
+                ("Printed / Conditions", 320),
+            ]):
+                self._specs_list.InsertColumn(idx, heading, width=width)
+            specs_sizer.Add(self._specs_list, 1, wx.EXPAND)
+            specs_panel.SetSizer(specs_sizer)
+            detail_nb.AddPage(specs_panel, "Verified Specs")
+
+            # Sub-tab: Pins
+            pins_panel = wx.Panel(detail_nb)
+            pins_sizer = wx.BoxSizer(wx.VERTICAL)
+            self._pins_list = wx.ListCtrl(pins_panel, style=wx.LC_REPORT)
+            for idx, (heading, width) in enumerate([
+                ("Pin #", 80),
+                ("Pin Name", 220),
+                ("Electrical Type", 150),
+                ("Signal Roles", 360),
+            ]):
+                self._pins_list.InsertColumn(idx, heading, width=width)
+            pins_sizer.Add(self._pins_list, 1, wx.EXPAND)
+            pins_panel.SetSizer(pins_sizer)
+            detail_nb.AddPage(pins_panel, "Pins")
+
+            # Sub-tab: Orderables
+            ord_panel = wx.Panel(detail_nb)
+            ord_sizer = wx.BoxSizer(wx.VERTICAL)
+            self._orderables_list = wx.ListCtrl(ord_panel, style=wx.LC_REPORT)
+            for idx, (heading, width) in enumerate([
+                ("Ordering Code", 240),
+                ("Package Code", 180),
+                ("Temp Grade", 160),
+                ("Lifecycle", 120),
+            ]):
+                self._orderables_list.InsertColumn(idx, heading, width=width)
+            ord_sizer.Add(self._orderables_list, 1, wx.EXPAND)
+            ord_panel.SetSizer(ord_sizer)
+            detail_nb.AddPage(ord_panel, "Orderables")
+
+            sizer.Add(detail_nb, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Action buttons
+            act_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._add_sym_btn = wx.Button(tab, label="Add Symbol to Project")
+            self._add_sym_btn.Disable()
+            self._add_sym_btn.Bind(wx.EVT_BUTTON, self._on_add_cloud_symbol)
+            self._place_cloud_fp_btn = wx.Button(tab, label="Place on PCB")
+            self._place_cloud_fp_btn.Disable()
+            self._place_cloud_fp_btn.SetToolTip(
+                "Enabled only when a verified footprint is installed (Coppr Cloud /v1/parts never fabricates footprints)."
+            )
+            self._place_cloud_fp_btn.Bind(wx.EVT_BUTTON, self._on_place_cloud_footprint)
+            act_row.Add(self._add_sym_btn, 0, wx.RIGHT, 8)
+            act_row.Add(self._place_cloud_fp_btn, 0)
+            sizer.Add(act_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(sizer)
+            return tab
+
+        def _populate_part_details(self, part: Dict[str, Any]) -> None:
+            self._selected_part = part
+            self._cloud_import_result = None
+            rev = part.get("revision") if isinstance(part.get("revision"), dict) else {}
+            ver = rev.get("verification_status") or "unknown"
+            rev_id = rev.get("id")
+            hdr = (
+                f"{part.get('manufacturer') or ''} {part.get('mpn') or ''}  |  "
+                f"Revision: {rev.get('label') or rev_id or '-'}  |  "
+                f"Verification: {ver}  |  "
+                f"Specs: {len(part.get('facts') or [])}  |  Pins: {len(part.get('pins') or [])}"
+            )
+            self._part_header_lbl.SetLabel(hdr)
+
+            self._specs_list.DeleteAllItems()
+            for fact in part.get("facts") or []:
+                if not isinstance(fact, dict):
+                    continue
+                row = self._specs_list.InsertItem(self._specs_list.GetItemCount(), str(fact.get("key") or ""))
+                self._specs_list.SetItem(row, 1, format_fact_range(fact))
+                self._specs_list.SetItem(row, 2, str(fact.get("status") or ""))
+                printed = str(fact.get("printed") or "")
+                cond = fact.get("conditions")
+                if not printed and isinstance(cond, dict) and cond:
+                    printed = ", ".join(f"{k}={v}" for k, v in list(cond.items())[:3])
+                self._specs_list.SetItem(row, 3, printed)
+
+            self._pins_list.DeleteAllItems()
+            for pin in part.get("pins") or []:
+                if not isinstance(pin, dict):
+                    continue
+                row = self._pins_list.InsertItem(
+                    self._pins_list.GetItemCount(),
+                    str(pin.get("pin_number") or pin.get("number") or ""),
+                )
+                self._pins_list.SetItem(row, 1, str(pin.get("pin_name") or pin.get("name") or ""))
+                self._pins_list.SetItem(row, 2, str(pin.get("electrical_type") or "unspecified"))
+                roles = pin.get("signal_roles") or []
+                self._pins_list.SetItem(row, 3, ", ".join(str(r) for r in roles) if isinstance(roles, list) else str(roles))
+
+            self._orderables_list.DeleteAllItems()
+            for orderable in part.get("orderables") or []:
+                if not isinstance(orderable, dict):
+                    continue
+                row = self._orderables_list.InsertItem(
+                    self._orderables_list.GetItemCount(),
+                    str(orderable.get("code") or ""),
+                )
+                self._orderables_list.SetItem(row, 1, str(orderable.get("package_code") or ""))
+                self._orderables_list.SetItem(row, 2, str(orderable.get("temperature_grade") or ""))
+                self._orderables_list.SetItem(row, 3, str(orderable.get("lifecycle") or ""))
+
+            self._add_sym_btn.Enable()
+            self._place_cloud_fp_btn.Disable()
+
+        def _on_lookup_mpn(self, _event: Any) -> None:
+            mpn = self._mpn_ctrl.GetValue().strip()
+            if not mpn:
+                wx.MessageBox("Enter an MPN to look up.", PLUGIN_NAME, wx.OK | wx.ICON_INFORMATION, parent=self)
+                return
+            self._lookup_btn.Disable()
+            self._set_status(f"Looking up {mpn} in Coppr Cloud...")
+
+            def on_ok(part: Dict[str, Any]) -> None:
+                self._lookup_btn.Enable()
+                self._search_results = [part]
+                self._results_list.DeleteAllItems()
+                row = self._results_list.InsertItem(0, str(part.get("mpn") or ""))
+                self._results_list.SetItem(row, 1, str(part.get("manufacturer") or ""))
+                self._results_list.SetItem(row, 2, str(part.get("lifecycle_status") or ""))
+                self._results_list.SetItem(row, 3, str(part.get("description") or ""))
+                self._populate_part_details(part)
+                self._set_status(f"Loaded {part.get('mpn')} from Coppr Cloud.")
+
+            def on_err(exc: Exception) -> None:
+                self._lookup_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+                wx.MessageBox(msg, "Cloud Lookup Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("lookup-mpn", lambda: self._api_client().get_part(mpn), on_ok, on_err)
+
+        def _on_search_category(self, _event: Any) -> None:
+            category = self._cat_combo.GetValue().strip() or None
+            include_review = self._include_review_cb.GetValue()
+            self._search_cat_btn.Disable()
+            self._set_status(f"Searching Coppr Cloud ({category or 'all categories'})...")
+
+            def on_ok(resp: Dict[str, Any]) -> None:
+                self._search_cat_btn.Enable()
+                rows = resp.get("results") or []
+                self._search_results = rows
+                self._results_list.DeleteAllItems()
+                for item in rows:
+                    row = self._results_list.InsertItem(self._results_list.GetItemCount(), str(item.get("mpn") or ""))
+                    self._results_list.SetItem(row, 1, str(item.get("manufacturer") or ""))
+                    self._results_list.SetItem(row, 2, str(item.get("lifecycle_status") or ""))
+                    self._results_list.SetItem(row, 3, str(item.get("description") or ""))
+                self._set_status(f"Found {len(rows)} published part(s).")
+
+            def on_err(exc: Exception) -> None:
+                self._search_cat_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+                wx.MessageBox(msg, "Category Search Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async(
+                "search-parts",
+                lambda: self._api_client().search_parts(
+                    category=category,
+                    requirements=[],
+                    include_review=include_review,
+                    limit=50,
+                ),
+                on_ok,
+                on_err,
+            )
+
+        def _on_select_search_result(self, event: Any) -> None:
+            idx = event.GetIndex()
+            if idx < 0 or idx >= len(self._search_results):
+                return
+            item = self._search_results[idx]
+            mpn = str(item.get("mpn") or "").strip()
+            if not mpn:
+                return
+            if "pins" in item and "facts" in item:
+                self._populate_part_details(item)
+                return
+            self._set_status(f"Fetching verified specs & pinout for {mpn}...")
+
+            def on_ok(part: Dict[str, Any]) -> None:
+                self._populate_part_details(part)
+                self._set_status(f"Loaded {mpn}.")
+
+            def on_err(exc: Exception) -> None:
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+
+            self._run_async("fetch-part", lambda: self._api_client().get_part(mpn), on_ok, on_err)
+
+        def _on_add_cloud_symbol(self, _event: Any) -> None:
+            if not self._selected_part:
+                return
+            proj_dir = self._resolve_project_dir(prompt_if_missing=True)
+            if proj_dir is None:
+                return
+            try:
+                res = import_cloud_part(
+                    self._selected_part,
+                    proj_dir,
+                    lib_name=self._config.default_lib_name,
+                )
+            except Exception as exc:  # noqa: BLE001
+                wx.MessageBox(f"Import failed: {exc}", PLUGIN_NAME, wx.OK | wx.ICON_ERROR, parent=self)
+                return
+            self._cloud_import_result = res
+            if res.footprint_files and self._board is not None:
+                self._place_cloud_fp_btn.Enable()
+            else:
+                self._place_cloud_fp_btn.Disable()
+            self._set_status(f"Added {', '.join(res.symbol_ids)} to {res.sym_lib_path}.")
+            wx.MessageBox(res.summary_text(), "Symbol Added to Project", wx.OK | wx.ICON_INFORMATION, parent=self)
+
+        def _on_place_cloud_footprint(self, _event: Any) -> None:
+            res = self._cloud_import_result
+            if not res or not res.footprint_files or not res.fp_lib_dir or self._board is None:
+                return
+            self._place_footprint_from_import(res, self._selected_part or {})
+
+        # -- Tab 2: Parse Datasheet -------------------------------------------
+
+        def _build_parse_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            sizer = wx.BoxSizer(wx.VERTICAL)
+
+            # Submit box
+            box = wx.StaticBox(tab, label="Submit Datasheet to Coppr Parser (481 Verification Checks)")
+            box_sizer = wx.StaticBoxSizer(box, wx.VERTICAL)
+
+            mode_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._mode_pdf = wx.RadioButton(tab, label="Local PDF File", style=wx.RB_GROUP)
+            self._mode_url = wx.RadioButton(tab, label="Datasheet URL")
+            self._mode_pdf.SetValue(True)
+            self._mode_pdf.Bind(wx.EVT_RADIOBUTTON, self._on_parse_mode_change)
+            self._mode_url.Bind(wx.EVT_RADIOBUTTON, self._on_parse_mode_change)
+            mode_row.Add(self._mode_pdf, 0, wx.RIGHT, 16)
+            mode_row.Add(self._mode_url, 0)
+            box_sizer.Add(mode_row, 0, wx.ALL, 6)
+
+            grid = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
+            grid.AddGrowableCol(1, 1)
+
+            grid.Add(wx.StaticText(tab, label="PDF / URL:"), 0, wx.ALIGN_CENTER_VERTICAL)
+            src_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._parse_source_ctrl = wx.TextCtrl(tab)
+            self._parse_source_ctrl.SetHint("Select a local PDF datasheet (<= 40 MB)")
+            self._browse_pdf_btn = wx.Button(tab, label="Browse PDF...")
+            self._browse_pdf_btn.Bind(wx.EVT_BUTTON, self._on_browse_pdf)
+            src_row.Add(self._parse_source_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            src_row.Add(self._browse_pdf_btn, 0)
+            grid.Add(src_row, 1, wx.EXPAND)
+
+            grid.Add(wx.StaticText(tab, label="MPN / Manufacturer:"), 0, wx.ALIGN_CENTER_VERTICAL)
+            meta_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._parse_mpn_ctrl = wx.TextCtrl(tab)
+            self._parse_mpn_ctrl.SetHint("MPN (required)")
+            self._parse_mfr_ctrl = wx.TextCtrl(tab)
+            self._parse_mfr_ctrl.SetHint("Manufacturer (required)")
+            self._parse_cat_ctrl = wx.ComboBox(tab, choices=COMMON_CATEGORIES, style=wx.CB_DROPDOWN)
+            self._parse_cat_ctrl.SetHint("Category (optional)")
+            meta_row.Add(self._parse_mpn_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            meta_row.Add(self._parse_mfr_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            meta_row.Add(self._parse_cat_ctrl, 1, wx.EXPAND)
+            grid.Add(meta_row, 1, wx.EXPAND)
+
+            box_sizer.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+            submit_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._submit_job_btn = wx.Button(tab, label="Parse with Coppr")
+            self._submit_job_btn.Bind(wx.EVT_BUTTON, self._on_submit_parse_job)
+            self._refresh_jobs_btn = wx.Button(tab, label="Refresh Recent Jobs")
+            self._refresh_jobs_btn.Bind(wx.EVT_BUTTON, self._on_refresh_jobs)
+            submit_row.Add(self._submit_job_btn, 0, wx.RIGHT, 8)
+            submit_row.Add(self._refresh_jobs_btn, 0)
+            box_sizer.Add(submit_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+            sizer.Add(box_sizer, 0, wx.EXPAND | wx.ALL, 8)
+
+            # Recent jobs table
+            self._jobs_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 150))
+            for idx, (heading, width) in enumerate([
+                ("Job ID", 110),
+                ("MPN", 160),
+                ("Manufacturer", 140),
+                ("Status", 90),
+                ("Step", 120),
+                ("Pages", 60),
+                ("Cost (USD)", 170),
+            ]):
+                self._jobs_list.InsertColumn(idx, heading, width=width)
+            self._jobs_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_job)
+            sizer.Add(self._jobs_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Live progress bar & log
+            self._job_status_lbl = wx.StaticText(tab, label="Select a job or click 'Refresh Recent Jobs'.")
+            self._job_gauge = wx.Gauge(tab, range=100, size=(-1, 16))
+            self._job_events_txt = wx.TextCtrl(
+                tab,
+                style=wx.TE_MULTILINE | wx.TE_READONLY,
+                size=(-1, 95),
+            )
+            sizer.Add(self._job_status_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+            sizer.Add(self._job_gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            sizer.Add(self._job_events_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Import & place buttons
+            imp_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._import_export_btn = wx.Button(tab, label="Import Symbol & Footprint to Project")
+            self._import_export_btn.Disable()
+            self._import_export_btn.Bind(wx.EVT_BUTTON, self._on_import_job_export)
+            self._place_job_fp_btn = wx.Button(tab, label="Place Imported Footprint on PCB")
+            self._place_job_fp_btn.Disable()
+            self._place_job_fp_btn.Bind(wx.EVT_BUTTON, self._on_place_job_footprint)
+            imp_row.Add(self._import_export_btn, 0, wx.RIGHT, 8)
+            imp_row.Add(self._place_job_fp_btn, 0)
+            sizer.Add(imp_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(sizer)
+            return tab
+
+        def _on_parse_mode_change(self, _event: Any) -> None:
+            is_pdf = self._mode_pdf.GetValue()
+            self._browse_pdf_btn.Enable(is_pdf)
+            self._parse_source_ctrl.SetHint(
+                "Select a local PDF datasheet (<= 40 MB)" if is_pdf else "https://manufacturer.com/datasheet.pdf"
+            )
+
+        def _on_browse_pdf(self, _event: Any) -> None:
+            with wx.FileDialog(
+                self,
+                "Choose Datasheet PDF",
+                wildcard="PDF files (*.pdf)|*.pdf|All files (*.*)|*.*",
+                style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+            ) as dlg:
+                if dlg.ShowModal() == wx.ID_OK:
+                    self._parse_source_ctrl.SetValue(dlg.GetPath())
+                    if not self._parse_mpn_ctrl.GetValue().strip():
+                        self._parse_mpn_ctrl.SetValue(Path(dlg.GetPath()).stem)
+
+        def _on_submit_parse_job(self, _event: Any) -> None:
+            src = self._parse_source_ctrl.GetValue().strip()
+            mpn = self._parse_mpn_ctrl.GetValue().strip()
+            mfr = self._parse_mfr_ctrl.GetValue().strip()
+            cat = self._parse_cat_ctrl.GetValue().strip() or None
+            is_pdf = self._mode_pdf.GetValue()
+
+            if not src or not mpn or not mfr:
+                wx.MessageBox(
+                    "Provide a datasheet PDF/URL, MPN, and Manufacturer.",
+                    PLUGIN_NAME,
+                    wx.OK | wx.ICON_WARNING,
+                    parent=self,
+                )
+                return
+
+            self._submit_job_btn.Disable()
+            self._set_status(f"Submitting {mpn} to Coppr Parser...")
+
+            def task() -> Dict[str, Any]:
+                client = self._api_client()
+                if is_pdf:
+                    return client.submit_job_pdf(pdf_path=Path(src), manufacturer=mfr, mpn=mpn, category=cat)
+                return client.submit_job_url(datasheet_url=src, manufacturer=mfr, mpn=mpn, category=cat)
+
+            def on_ok(accepted: Dict[str, Any]) -> None:
+                self._submit_job_btn.Enable()
+                jid = str(accepted.get("job_id") or "")
+                self._selected_job_id = jid
+                self._live_etag = None
+                self._set_status(f"Queued parse job {jid[:12]}...")
+                self._on_refresh_jobs(None)
+                if jid:
+                    self._poll_selected_job()
+                    if not self._poll_timer.IsRunning():
+                        self._poll_timer.Start(5000)
+
+            def on_err(exc: Exception) -> None:
+                self._submit_job_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+                wx.MessageBox(msg, "Datasheet Submission Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("submit-job", task, on_ok, on_err)
+
+        def _on_refresh_jobs(self, _event: Any) -> None:
+            self._refresh_jobs_btn.Disable()
+            self._set_status("Loading recent parse jobs...")
+
+            def on_ok(resp: Dict[str, Any]) -> None:
+                self._refresh_jobs_btn.Enable()
+                self._jobs = list(resp.get("jobs") or [])
+                self._jobs_list.DeleteAllItems()
+                for job in self._jobs:
+                    row = self._jobs_list.InsertItem(
+                        self._jobs_list.GetItemCount(),
+                        str(job.get("id") or "")[:12],
+                    )
+                    self._jobs_list.SetItem(row, 1, str(job.get("mpn") or ""))
+                    self._jobs_list.SetItem(row, 2, str(job.get("manufacturer") or ""))
+                    self._jobs_list.SetItem(row, 3, str(job.get("status") or ""))
+                    self._jobs_list.SetItem(row, 4, str(job.get("step") or "-"))
+                    self._jobs_list.SetItem(row, 5, str(job.get("pages") or "-"))
+                    self._jobs_list.SetItem(row, 6, format_cost_summary(job.get("cost")))
+                self._set_status(f"Loaded {len(self._jobs)} recent parse job(s).")
+
+            def on_err(exc: Exception) -> None:
+                self._refresh_jobs_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+                wx.MessageBox(msg, "Could Not List Jobs", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("list-jobs", lambda: self._api_client().list_jobs(limit=50, include_cost=True), on_ok, on_err)
+
+        def _on_select_job(self, event: Any) -> None:
+            idx = event.GetIndex()
+            if idx < 0 or idx >= len(self._jobs):
+                return
+            job = self._jobs[idx]
+            self._selected_job_id = str(job.get("id") or "")
+            self._live_etag = None
+            self._job_import_result = None
+            self._place_job_fp_btn.Disable()
+            self._poll_selected_job()
+
+        def _on_poll_timer(self, _event: Any) -> None:
+            if not self._selected_job_id:
+                self._poll_timer.Stop()
+                return
+            if self._selected_job and self._selected_job.get("status") in ("succeeded", "failed"):
+                self._poll_timer.Stop()
+                return
+            self._poll_selected_job()
+
+        def _poll_selected_job(self) -> None:
+            jid = self._selected_job_id
+            if not jid:
+                return
+
+            def task() -> Dict[str, Any]:
+                client = self._api_client()
+                job = client.get_job(jid, include_cost=True)
+                cost_data = job.get("cost")
+                if cost_data is None:
+                    try:
+                        cost_resp = client.get_job_cost(jid)
+                        cost_data = cost_resp.get("cost")
+                    except CopprApiError:
+                        cost_data = None
+                live_payload = None
+                new_etag = self._live_etag
+                try:
+                    new_etag, live_payload = client.get_job_live(jid, etag=self._live_etag)
+                except CopprApiError:
+                    pass
+                return {"job": job, "cost": cost_data, "etag": new_etag, "live": live_payload}
+
+            def on_ok(bundle: Dict[str, Any]) -> None:
+                job = bundle["job"]
+                if str(job.get("id") or "") != self._selected_job_id:
+                    return
+                self._selected_job = job
+                self._live_etag = bundle.get("etag")
+                pct, status_line = format_job_progress(job)
+                cost_line = format_cost_summary(bundle.get("cost"))
+                self._job_status_lbl.SetLabel(f"{status_line}  |  Cost: {cost_line}")
+                self._job_gauge.SetValue(pct)
+
+                lines: List[str] = []
+                steps_done = [s.get("step") for s in (job.get("completed_steps") or []) if isinstance(s, dict)]
+                if steps_done:
+                    lines.append("Completed layers: " + " -> ".join(str(s) for s in steps_done))
+                live = bundle.get("live")
+                if isinstance(live, dict):
+                    ver = live.get("verification") if isinstance(live.get("verification"), dict) else {}
+                    summary = ver.get("summary") if isinstance(ver.get("summary"), dict) else {}
+                    if summary:
+                        lines.append(
+                            f"Verification: verified={summary.get('verified', 0)}, "
+                            f"needs_review={summary.get('needs_review', 0)}, "
+                            f"withheld={summary.get('withheld', 0)}"
+                        )
+                    specs = live.get("specs") or []
+                    pins = live.get("pins") or []
+                    if specs or pins:
+                        lines.append(f"Extracted items so far: {len(specs)} spec(s), {len(pins)} pin(s)")
+                for ev in (job.get("events") or [])[-8:]:
+                    if isinstance(ev, dict):
+                        lines.append(f"[{ev.get('step', '')}] {ev.get('text', '')}")
+                if lines:
+                    self._job_events_txt.SetValue("\n".join(lines))
+
+                status = str(job.get("status") or "")
+                self._import_export_btn.Enable(status == "succeeded")
+                if status in ("queued", "running"):
+                    if not self._poll_timer.IsRunning():
+                        self._poll_timer.Start(5000)
+                elif self._poll_timer.IsRunning():
+                    self._poll_timer.Stop()
+
+            def on_err(exc: Exception) -> None:
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+
+            self._run_async("poll-job", task, on_ok, on_err)
+
+        def _on_import_job_export(self, _event: Any) -> None:
+            jid = self._selected_job_id
+            if not jid:
+                return
+            proj_dir = self._resolve_project_dir(prompt_if_missing=True)
+            if proj_dir is None:
+                return
+            self._import_export_btn.Disable()
+            self._set_status(f"Downloading export zip for job {jid[:12]}...")
+
+            job_meta = self._selected_job or {}
+
+            def task() -> ImportResult:
+                zip_bytes = self._api_client().download_job_export(jid)
+                return import_export_zip(
+                    zip_bytes,
+                    proj_dir,
+                    lib_name=self._config.default_lib_name,
+                    fallback_mpn=str(job_meta.get("mpn") or ""),
+                    fallback_manufacturer=str(job_meta.get("manufacturer") or ""),
+                )
+
+            def on_ok(res: ImportResult) -> None:
+                self._import_export_btn.Enable()
+                self._job_import_result = res
+                can_place = bool(res.footprint_files and res.fp_lib_dir and self._board is not None)
+                self._place_job_fp_btn.Enable(can_place)
+                self._set_status(f"Imported {res.mpn} into {proj_dir}.")
+                wx.MessageBox(res.summary_text(), "Export Imported", wx.OK | wx.ICON_INFORMATION, parent=self)
+
+            def on_err(exc: Exception) -> None:
+                self._import_export_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_status(msg)
+                wx.MessageBox(msg, "Export Import Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("import-export", task, on_ok, on_err)
+
+        def _on_place_job_footprint(self, _event: Any) -> None:
+            res = self._job_import_result
+            if not res or not res.footprint_files or not res.fp_lib_dir or self._board is None:
+                return
+            self._place_footprint_from_import(res, self._selected_job or {})
+
+        def _place_footprint_from_import(self, res: ImportResult, part_meta: Dict[str, Any]) -> None:
+            if not res.fp_lib_dir or not res.footprint_files:
+                return
+            fp_stem = res.footprint_files[0].stem
+            prefix = infer_reference_prefix(part_meta)
+            try:
+                placed = pcb_bridge.load_and_place_footprint(
+                    self._board,
+                    res.fp_lib_dir,
+                    fp_stem,
+                    ref_prefix=prefix,
+                    value=res.mpn,
+                )
+            except Exception as exc:  # noqa: BLE001
+                wx.MessageBox(f"Could not place footprint: {exc}", PLUGIN_NAME, wx.OK | wx.ICON_ERROR, parent=self)
+                return
+            x_mm, y_mm = placed["position_mm"]
+            self._set_status(
+                f"Placed {placed['reference']} ({placed['footprint']}) at ({x_mm:.2f}, {y_mm:.2f}) mm."
+            )
+
+        # -- Tab 3: Pre-Fab Triage --------------------------------------------
+
+        def _build_triage_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            sizer = wx.BoxSizer(wx.VERTICAL)
+
+            top_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._run_triage_btn = wx.Button(tab, label="Run Pre-Fab Triage")
+            self._run_triage_btn.Bind(wx.EVT_BUTTON, self._on_run_triage)
+            self._open_triage_btn = wx.Button(tab, label="Open Triage JSON...")
+            self._open_triage_btn.Bind(wx.EVT_BUTTON, self._on_open_triage_json)
+            self._cli_status_lbl = wx.StaticText(tab, label="")
+            top_row.Add(self._run_triage_btn, 0, wx.RIGHT, 8)
+            top_row.Add(self._open_triage_btn, 0, wx.RIGHT, 12)
+            top_row.Add(self._cli_status_lbl, 1, wx.ALIGN_CENTER_VERTICAL)
+            sizer.Add(top_row, 0, wx.EXPAND | wx.ALL, 8)
+
+            # Tier filters + summary
+            filt_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._tier_cbs: Dict[int, wx.CheckBox] = {}
+            for tier_num, label in (
+                (1, "Tier 1: Board-killers"),
+                (2, "Tier 2: High-risk"),
+                (3, "Tier 3: Advisories"),
+                (4, "Tier 4: Not verified"),
+            ):
+                cb = wx.CheckBox(tab, label=label)
+                cb.SetValue(True)
+                cb.Bind(wx.EVT_CHECKBOX, lambda _e: self._render_triage_table())
+                self._tier_cbs[tier_num] = cb
+                filt_row.Add(cb, 0, wx.RIGHT, 12)
+            sizer.Add(filt_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            self._triage_summary_lbl = wx.StaticText(
+                tab,
+                label="Run Pre-Fab Triage on the active KiCad project to inspect source-cited findings.",
+            )
+            sizer.Add(self._triage_summary_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+            # Findings list
+            self._triage_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+            for idx, (heading, width) in enumerate([
+                ("Tier", 65),
+                ("Code", 170),
+                ("RefDes", 110),
+                ("Count", 55),
+                ("Finding", 320),
+                ("Source", 210),
+            ]):
+                self._triage_list.InsertColumn(idx, heading, width=width)
+            self._triage_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_triage_finding)
+            self._triage_list.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._on_focus_selected_refdes)
+            sizer.Add(self._triage_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Detail box
+            self._triage_detail_txt = wx.TextCtrl(
+                tab,
+                style=wx.TE_MULTILINE | wx.TE_READONLY,
+                size=(-1, 110),
+            )
+            sizer.Add(self._triage_detail_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Focus button row
+            focus_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._focus_ref_btn = wx.Button(tab, label="Focus Component in PCB")
+            self._focus_ref_btn.Disable()
+            self._focus_ref_btn.Bind(wx.EVT_BUTTON, self._on_focus_selected_refdes)
+            install_btn = wx.Button(tab, label="Get Coppr CLI (copprlab.com)")
+            install_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(WEBSITE_URL))
+            focus_row.Add(self._focus_ref_btn, 0, wx.RIGHT, 8)
+            focus_row.Add(install_btn, 0)
+            sizer.Add(focus_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(sizer)
+            return tab
+
+        def _refresh_cli_status(self) -> None:
+            cli = discover_copper_cli(self._config.copper_cli_path)
+            if cli is not None:
+                self._cli_status_lbl.SetLabel(f"Coppr CLI: {cli}")
+            else:
+                self._cli_status_lbl.SetLabel("Coppr CLI not found on PATH (configure in Settings or install at copprlab.com)")
+
+        def _display_triage_report(self, report: TriageReport) -> None:
+            self._triage_report = report
+            self._triage_summary_lbl.SetLabel(f"{report.project}  —  {report.summary}")
+            self._render_triage_table()
+
+        def _render_triage_table(self) -> None:
+            self._triage_list.DeleteAllItems()
+            self._visible_findings = []
+            self._focus_ref_btn.Disable()
+            if not self._triage_report:
+                return
+            for finding in self._triage_report.findings:
+                cb = self._tier_cbs.get(finding.tier)
+                if cb is not None and not cb.GetValue():
+                    continue
+                self._visible_findings.append(finding)
+                row = self._triage_list.InsertItem(
+                    self._triage_list.GetItemCount(),
+                    f"Tier {finding.tier}",
+                )
+                self._triage_list.SetItem(row, 1, finding.code)
+                self._triage_list.SetItem(row, 2, ", ".join(finding.refdes[:4]))
+                self._triage_list.SetItem(row, 3, str(finding.count))
+                self._triage_list.SetItem(row, 4, finding.title)
+                self._triage_list.SetItem(row, 5, finding.source)
+
+        def _selected_finding(self) -> Optional[TriageFinding]:
+            idx = self._triage_list.GetFirstSelected()
+            if idx < 0 or idx >= len(self._visible_findings):
+                return None
+            return self._visible_findings[idx]
+
+        def _on_select_triage_finding(self, _event: Any) -> None:
+            finding = self._selected_finding()
+            if finding is None:
+                self._focus_ref_btn.Disable()
+                return
+            lines = [
+                f"Tier {finding.tier} ({TIER_TITLES.get(finding.tier, '')}) — {finding.code}",
+                f"Finding: {finding.detail}",
+                f"Source: {finding.source}",
+            ]
+            if finding.risk:
+                lines.append(f"Risk: {finding.risk}")
+            if finding.fix:
+                lines.append(f"Fix: {finding.fix}")
+            if finding.refdes:
+                lines.append(f"Components: {', '.join(finding.refdes)}")
+            self._triage_detail_txt.SetValue("\n".join(lines))
+            self._focus_ref_btn.Enable(bool(finding.refdes and self._board is not None))
+
+            # Clicking a finding with a refdes highlights it immediately when a board is open
+            if finding.refdes and self._board is not None:
+                for ref in finding.refdes:
+                    if pcb_bridge.focus_reference(self._board, ref):
+                        self._set_status(f"Focused {ref} in PCB Editor.")
+                        break
+
+        def _on_focus_selected_refdes(self, _event: Any) -> None:
+            finding = self._selected_finding()
+            if finding is None or not finding.refdes or self._board is None:
+                return
+            for ref in finding.refdes:
+                if pcb_bridge.focus_reference(self._board, ref):
+                    self._set_status(f"Focused {ref} in PCB Editor.")
+                    return
+            self._set_status(f"None of {', '.join(finding.refdes)} found on the open board.")
+
+        def _on_run_triage(self, _event: Any) -> None:
+            proj_dir = self._resolve_project_dir(prompt_if_missing=True)
+            if proj_dir is None:
+                return
+            self._run_triage_btn.Disable()
+            self._set_status(f"Running Coppr Pre-Fab Triage on {proj_dir.name}...")
+
+            cli_cfg = self._config.copper_cli_path
+
+            def on_ok(res: Any) -> None:
+                self._run_triage_btn.Enable()
+                if not res.available:
+                    self._set_status("Coppr CLI not installed.")
+                    wx.MessageBox(res.install_hint, "Coppr CLI Not Found", wx.OK | wx.ICON_INFORMATION, parent=self)
+                    return
+                if res.error:
+                    self._set_status(res.error)
+                    wx.MessageBox(res.error, "Pre-Fab Triage Error", wx.OK | wx.ICON_ERROR, parent=self)
+                    return
+                if res.report is not None:
+                    self._display_triage_report(res.report)
+                    self._set_status(f"Pre-Fab Triage complete: {res.report.summary}")
+
+            def on_err(exc: Exception) -> None:
+                self._run_triage_btn.Enable()
+                self._set_status(str(exc))
+                wx.MessageBox(str(exc), "Pre-Fab Triage Error", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async(
+                "prefab-triage",
+                lambda: run_prefab_triage(proj_dir, configured_cli=cli_cfg),
+                on_ok,
+                on_err,
+            )
+
+        def _on_open_triage_json(self, _event: Any) -> None:
+            with wx.FileDialog(
+                self,
+                "Open Coppr Pre-Fab Triage or Board Review JSON",
+                wildcard="JSON files (*.json)|*.json|All files (*.*)|*.*",
+                style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
+            ) as dlg:
+                if dlg.ShowModal() != wx.ID_OK:
+                    return
+                path = Path(dlg.GetPath())
+            try:
+                report = load_triage_file(path)
+            except Exception as exc:  # noqa: BLE001
+                wx.MessageBox(f"Could not read triage file: {exc}", PLUGIN_NAME, wx.OK | wx.ICON_ERROR, parent=self)
+                return
+            self._display_triage_report(report)
+            self._set_status(f"Loaded {path.name}: {report.summary}")
+
+        # -- Settings ---------------------------------------------------------
+
+        def _on_open_settings(self, _event: Any) -> None:
+            with SettingsDialog(self, self._config) as dlg:
+                if dlg.ShowModal() == wx.ID_OK:
+                    self._config = dlg.updated_config
+                    try:
+                        save_config(self._config, self._config_path)
+                    except OSError as exc:
+                        wx.MessageBox(
+                            f"Could not save settings: {exc}",
+                            PLUGIN_NAME,
+                            wx.OK | wx.ICON_ERROR,
+                            parent=self,
+                        )
+                        return
+                    self._refresh_header_status()
+                    self._refresh_cli_status()
+                    self._set_status("Settings saved.")
