@@ -33,16 +33,37 @@
 - **KiCad:** 8.0, 9.x, and 10.x (tested end-to-end against KiCad 9.0.9 and KiCad 10.0.8)
 - **Dependencies:** None beyond Python 3 standard library and KiCad's bundled `wxPython` and `pcbnew`.
 
+## Screenshots
+
+Captured directly from **KiCad 10.0.8** and `wxPython 4.2.3`:
+
+### Install, Toolbar & Settings
+![Coppr for KiCad in KiCad 10 Plugin and Content Manager, PCB Editor toolbar, and Settings dialog](docs/screenshots/01-install-settings.png)
+
+### Tab 1 — Cloud Parts
+![Coppr for KiCad Cloud Parts tab showing verified specs and symbol import](docs/screenshots/02-cloud-parts.png)
+
+### Tab 2 — Parse Datasheet
+![Coppr for KiCad Parse Datasheet tab showing 5-stage verification progress and model-free USD cost](docs/screenshots/03-parse-datasheet.png)
+
+### Tab 3 — Pre-Fab Triage & Live PCB Focus
+![Coppr for KiCad Pre-Fab Triage tab beside KiCad 10 PCB Editor highlighting U3](docs/screenshots/04-prefab-triage.png)
+
 ## Installation
 
-### Option 1 — Install via KiCad Plugin and Content Manager (PCM)
+### Option 1 — Official Coppr KiCad PCM Repository (Recommended · Auto-Updates)
+1. Open KiCad's **Plugin and Content Manager** -> **Manage Repositories** -> **+**.
+2. Paste `https://copprlab.com/kicad/repository.json` and click **Save**.
+3. Select **Coppr Official KiCad Repository** in the top dropdown, click **Install** on **Coppr for KiCad**, and click **Apply Pending Changes**.
+4. Open **PCB Editor** and click the **Coppr for KiCad** icon on the top toolbar (or **Tools -> External Plugins -> Coppr for KiCad**).
+
+### Option 2 — Install from `.zip` in KiCad PCM
 1. Download `coppr-kicad-<version>-pcm.zip` from [GitHub Releases](https://github.com/Copprlab/coppr-kicad/releases) (or build locally via `python scripts/build_pcm.py`).
-2. In KiCad, open **Plugin and Content Manager** -> **Install from File...** and select the `.zip` archive.
-3. Open **PCB Editor** and click the **Coppr for KiCad** button on the top toolbar (or **Tools -> External Plugins -> Coppr for KiCad**).
+2. In KiCad, open **Plugin and Content Manager** -> **Install from File...** -> select the `.zip` archive -> **Apply Pending Changes**.
 
 See [docs/KICAD_PCM_SUBMISSION.md](docs/KICAD_PCM_SUBMISSION.md) for the official KiCad PCM registry submission package (`pcm-registry/com.copprlab.kicad/`).
 
-### Option 2 — Manual Development Install
+### Option 3 — Manual Development Install
 Copy or symlink `plugins/` into your KiCad 3rd-party/scripting plugins directory (see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
 
 ## Configuration & API Keys
