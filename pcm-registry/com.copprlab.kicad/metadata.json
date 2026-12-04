@@ -1,0 +1,46 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v1",
+  "name": "Coppr for KiCad",
+  "description": "Pull verified parts from Coppr Cloud, parse datasheets with 481 checks, and run Pre-Fab Triage",
+  "description_full": "Coppr for KiCad connects KiCad 8, 9, and 10 directly to Coppr Cloud and the Coppr Parser API.\n\nFeatures:\n- Cloud Parts: Look up verified electronic components by MPN or search by category, inspect source-cited specs, pins, and orderables, and add clean schematic symbols directly to your KiCad project library.\n- Parse Datasheet: Upload a local PDF or submit a manufacturer datasheet URL to the 5-stage Coppr Parser pipeline (481 deterministic verification checks), monitor live progress and model-free parse cost, and import verified symbols and footprints directly into your project.\n- Pre-Fab Triage: Run local Coppr CLI design checks on your active KiCad project, review 4-tier source-cited findings, and click any component designator to select and focus it in the PCB Editor.\n\nZero third-party Python dependencies required — uses only Python standard library and KiCad's built-in wxPython and pcbnew.",
+  "identifier": "com.copprlab.kicad",
+  "type": "plugin",
+  "author": {
+    "name": "Coppr",
+    "contact": {
+      "web": "https://copprlab.com",
+      "email": "support@copprlab.com"
+    }
+  },
+  "maintainer": {
+    "name": "Coppr",
+    "contact": {
+      "web": "https://copprlab.com",
+      "email": "support@copprlab.com"
+    }
+  },
+  "license": "MIT",
+  "resources": {
+    "homepage": "https://copprlab.com",
+    "repository": "https://github.com/Copprlab/coppr-kicad"
+  },
+  "tags": [
+    "parts",
+    "datasheet",
+    "verification",
+    "triage",
+    "library",
+    "kicad"
+  ],
+  "versions": [
+    {
+      "version": "1.0.0",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "download_sha256": "3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb",
+      "download_size": 50914,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.0.0/coppr-kicad-1.0.0-pcm.zip",
+      "install_size": 171459
+    }
+  ]
+}
