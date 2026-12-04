@@ -13,7 +13,12 @@ from typing import Any, Dict, List
 from urllib.parse import parse_qs, urlparse
 
 from plugins.coppr_kicad.api import CopprApiClient, CopprApiError
-from tests.fixtures import build_sample_export_zip, esp32_s3_wroom_1_part, icm_42688_p_part
+from tests.fixtures import (
+    build_sample_export_zip,
+    esp32_s3_wroom_1_part,
+    icm_42688_p_part,
+    sample_pcb_review_api_result_json,
+)
 
 VALID_KEY = "cpr_testkey_valid_0000000000000000000000000000000"
 REVOKED_KEY = "cpr_testkey_revoked_00000000000000000000000000000"
@@ -77,8 +82,47 @@ class _MockCopprState:
         }
         self.transient_503_remaining = 0
         self.post_jobs_count = 0
+        self.post_reviews_count = 0
         self.last_multipart_body = b""
+        self.last_review_multipart_body = b""
         self.export_zip = build_sample_export_zip(draft_footprint=False, include_kicad=True)
+        self.review_result_doc = sample_pcb_review_api_result_json()
+        self.reviews: Dict[str, Dict[str, Any]] = {
+            "rev_a1b2c3d4e5f6789012345678": {
+                "review_id": "rev_a1b2c3d4e5f6789012345678",
+                "id": "rev_a1b2c3d4e5f6789012345678",
+                "status": "succeeded",
+                "step": "done",
+                "progress": {"step": "done", "fraction": 1.0, "message": "Review complete"},
+                "mode": "full",
+                "board_name": "sensor_node_rev_a",
+                "verdict": "fix_before_fab",
+                "counts": self.review_result_doc["counts"],
+                "hosted_report": self.review_result_doc["hosted_report"],
+                "error": None,
+                "created_at": "2026-12-04T04:00:00+00:00",
+                "cost": {"currency": "USD", "total_usd": 0.05, "cost_usd_raw": 0.05, "complete": True, "estimated": False, "chargeable": True, "breakdown": {"analysis_usd": 0.05, "document_ocr_usd": 0.0}, "metrics": {}},
+                "poll_url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678",
+                "result_url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678/result",
+            },
+            "rev_running_001": {
+                "review_id": "rev_running_001",
+                "id": "rev_running_001",
+                "status": "running",
+                "step": "analyzing",
+                "progress": {"step": "analyzing", "fraction": 0.4, "message": "Running Coppr PCB design review checks"},
+                "mode": "deterministic",
+                "board_name": "carrier_v2",
+                "verdict": None,
+                "counts": None,
+                "hosted_report": None,
+                "error": None,
+                "created_at": "2026-12-04T04:10:00+00:00",
+                "cost": {"currency": "USD", "total_usd": 0.0, "cost_usd_raw": 0.0, "complete": True, "estimated": True, "chargeable": False, "breakdown": {"analysis_usd": 0.0, "document_ocr_usd": 0.0}, "metrics": {}},
+                "poll_url": "/v1/reviews/rev_running_001",
+                "result_url": None,
+            },
+        }
 
 
 def _make_handler(state: _MockCopprState):
@@ -208,6 +252,32 @@ def _make_handler(state: _MockCopprState):
                     self.wfile.write(data)
                     return
 
+            if path == "/v1/reviews":
+                if not self._check_auth("jobs:write"):
+                    return
+                items = list(state.reviews.values())
+                self._send_json(200, {"reviews": items, "count": len(items)})
+                return
+
+            if path.startswith("/v1/reviews/"):
+                if not self._check_auth("jobs:write"):
+                    return
+                parts = path.strip("/").split("/")
+                rid = parts[2]
+                rev = state.reviews.get(rid)
+                if not rev:
+                    self._send_json(404, {"detail": "no such review for this organization or key", "reason": "not_found"})
+                    return
+                if len(parts) == 3:
+                    self._send_json(200, rev)
+                    return
+                if parts[3] == "result":
+                    if rev["status"] != "succeeded":
+                        self._send_json(409, {"detail": f"the review is {rev['status']}", "reason": "review_not_finished"})
+                        return
+                    self._send_json(200, state.review_result_doc)
+                    return
+
             self._send_json(404, {"detail": "not found", "reason": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802
@@ -297,6 +367,49 @@ def _make_handler(state: _MockCopprState):
                 self._send_json(202, {"job_id": jid, "status": "queued", "status_url": f"/v1/jobs/{jid}"})
                 return
 
+            if path == "/v1/reviews":
+                state.post_reviews_count += 1
+                token = self._check_auth("jobs:write")
+                if not token:
+                    return
+                if token == NO_CREDITS_KEY:
+                    self._send_json(
+                        402,
+                        {"detail": "insufficient credits for PCB review", "reason": "insufficient_credits"},
+                    )
+                    return
+                if token == QUOTA_KEY:
+                    self._send_json(
+                        429,
+                        {"detail": "review quota: 10 jobs per day for this key", "reason": "quota_jobs"},
+                        headers={"Retry-After": "1800"},
+                    )
+                    return
+                if state.transient_503_remaining > 0:
+                    state.transient_503_remaining -= 1
+                    self._send_json(503, {"detail": "review worker unavailable", "reason": "key_check_unavailable"})
+                    return
+                ctype = self.headers.get("Content-Type", "")
+                if not ctype.startswith("multipart/form-data"):
+                    self._send_json(400, {"detail": "multipart/form-data required", "reason": "bad_request"})
+                    return
+                state.last_review_multipart_body = raw
+                if b"PK" not in raw or b'name="file"' not in raw or b'name="mode"' not in raw:
+                    self._send_json(400, {"detail": "invalid project zip upload", "reason": "bad_zip"})
+                    return
+                rid = "rev_a1b2c3d4e5f6789012345678"
+                self._send_json(
+                    202,
+                    {
+                        "review_id": rid,
+                        "status": "queued",
+                        "poll_url": f"/v1/reviews/{rid}",
+                        "result_url": f"/v1/reviews/{rid}/result",
+                        "created_at": "2026-12-04T04:00:00+00:00",
+                    },
+                )
+                return
+
             self._send_json(404, {"detail": "not found", "reason": "not_found"})
 
     return Handler
@@ -320,6 +433,7 @@ class ApiClientIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.state.transient_503_remaining = 0
         self.state.post_jobs_count = 0
+        self.state.post_reviews_count = 0
 
     def _client(self, key: str = VALID_KEY) -> CopprApiClient:
         return CopprApiClient(self.base_url, key, max_retries=2, retry_backoff_s=0.01)
@@ -455,6 +569,78 @@ class ApiClientIntegrationTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.status_code, 503)
         self.assertEqual(self.state.post_jobs_count, 1)
+
+    def test_cloud_pcb_review_submit_poll_result_and_errors(self) -> None:
+        import zipfile
+
+        client = self._client(VALID_KEY)
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "sensor_node.zip"
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("sensor_node.kicad_pcb", "(kicad_pcb (version 20241229))\n")
+
+            accepted = client.submit_review(
+                zpath,
+                mode="full",
+                title="Sensor Node Rev A",
+                include_hosted_page=True,
+                share_mode="private_token",
+            )
+            self.assertEqual(accepted["review_id"], "rev_a1b2c3d4e5f6789012345678")
+            self.assertEqual(accepted["status"], "queued")
+            self.assertIn(b'name="mode"\r\n\r\nfull', self.state.last_review_multipart_body)
+            self.assertIn(b'name="include_hosted_page"\r\n\r\ntrue', self.state.last_review_multipart_body)
+            self.assertIn(b'name="share_mode"\r\n\r\nprivate_token', self.state.last_review_multipart_body)
+            self.assertIn(b'name="title"\r\n\r\nSensor Node Rev A', self.state.last_review_multipart_body)
+
+            listed = client.list_reviews(limit=20)
+            self.assertEqual(listed["count"], 2)
+
+            status = client.get_review(accepted["review_id"])
+            self.assertEqual(status["status"], "succeeded")
+            self.assertEqual(status["verdict"], "fix_before_fab")
+
+            result = client.get_review_result(accepted["review_id"])
+            self.assertEqual(result["schema"], "coppr.pcb_review_api_result/1")
+            self.assertTrue(result["hosted_report"]["url"].startswith("https://copprlab.com/r/"))
+
+            # Running review returns 409 review_not_finished
+            with self.assertRaises(CopprApiError) as ctx:
+                client.get_review_result("rev_running_001")
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertEqual(ctx.exception.reason, "review_not_finished")
+
+            # Error mappings: 401, 402, 403, 429, and NO auto-retry on POST /v1/reviews
+            with self.assertRaises(CopprApiError) as ctx401:
+                self._client(REVOKED_KEY).submit_review(zpath)
+            self.assertEqual(ctx401.exception.status_code, 401)
+
+            with self.assertRaises(CopprApiError) as ctx402:
+                self._client(NO_CREDITS_KEY).submit_review(zpath)
+            self.assertEqual(ctx402.exception.status_code, 402)
+
+            with self.assertRaises(CopprApiError) as ctx403:
+                self._client(READ_ONLY_KEY).submit_review(zpath)
+            self.assertEqual(ctx403.exception.status_code, 403)
+
+            with self.assertRaises(CopprApiError) as ctx429:
+                self._client(QUOTA_KEY).submit_review(zpath)
+            self.assertEqual(ctx429.exception.status_code, 429)
+            self.assertEqual(ctx429.exception.retry_after, 1800)
+
+            self.state.transient_503_remaining = 1
+            self.state.post_reviews_count = 0
+            with self.assertRaises(CopprApiError) as ctx503:
+                client.submit_review(zpath, mode="deterministic")
+            self.assertEqual(ctx503.exception.status_code, 503)
+            self.assertEqual(self.state.post_reviews_count, 1)
+
+            # Reject non-zip locally before upload
+            bad = Path(tmp) / "not_zip.zip"
+            bad.write_text("not a zip", encoding="utf-8")
+            with self.assertRaises(CopprApiError) as ctx_bad:
+                client.submit_review(bad)
+            self.assertEqual(ctx_bad.exception.reason, "bad_zip")
 
 
 if __name__ == "__main__":

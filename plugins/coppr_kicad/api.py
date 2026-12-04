@@ -1,4 +1,4 @@
-"""Pure-stdlib HTTP client for the Coppr Parser & Cloud Catalogue API.
+"""Pure-stdlib HTTP client for the Coppr Parser, Cloud Catalogue & PCB Review API.
 
 Matches the live routes and schemas of https://api.copprlab.com:
   - GET  /health
@@ -12,6 +12,10 @@ Matches the live routes and schemas of https://api.copprlab.com:
   - GET  /v1/jobs/{job_id}/cost
   - GET  /v1/jobs/{job_id}/result
   - GET  /v1/jobs/{job_id}/export (zip archive)
+  - POST /v1/reviews (multipart KiCad project .zip upload)
+  - GET  /v1/reviews
+  - GET  /v1/reviews/{review_id}
+  - GET  /v1/reviews/{review_id}/result
 """
 from __future__ import annotations
 
@@ -29,7 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import CopprConfig, validate_api_url
-from .version import CONSOLE_URL, DEFAULT_API_URL, MAX_PDF_BYTES, __version__
+from .version import CONSOLE_URL, DEFAULT_API_URL, MAX_PDF_BYTES, MAX_REVIEW_ZIP_BYTES, __version__
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 _SAFE_FILENAME_RE = re.compile(r'[\r\n"\\]')
@@ -110,10 +114,16 @@ def _friendly_error(
             return f"Parse job is still running ({detail or 'not finished yet'})."
         if reason == "job_failed":
             return f"Parse job failed: {detail or 'unknown parser error'}."
+        if reason == "review_not_finished":
+            return f"PCB review is still running ({detail or 'not finished yet'})."
+        if reason == "review_failed":
+            return f"PCB review failed: {detail or 'unknown review error'}."
         return detail or "Conflict with current job state."
     if status_code == 413 or reason == "body_too_large":
-        return "Uploaded file exceeds Coppr's 40 MB datasheet size limit."
+        return detail or "Uploaded file exceeds Coppr's archive/file size limit."
     if status_code == 400:
+        if reason == "bad_zip":
+            return detail or "Uploaded KiCad project archive is invalid or missing a .kicad_pcb file."
         return detail or "Invalid request parameters."
     if status_code == 422:
         return f"Invalid parameters: {detail}" if detail else "Invalid request parameters."
@@ -611,3 +621,100 @@ class CopprApiClient:
                 reason="invalid_export",
             )
         return raw
+
+    # -- Cloud PCB Design Reviews (/v1/reviews...) ----------------------------
+
+    def submit_review(
+        self,
+        zip_path: Path,
+        *,
+        mode: str = "full",
+        title: Optional[str] = None,
+        include_hosted_page: bool = True,
+        share_mode: str = "private_token",
+    ) -> Dict[str, Any]:
+        """POST /v1/reviews with multipart KiCad project .zip (never auto-retried)."""
+        norm_mode = (mode or "full").strip().lower()
+        if norm_mode not in ("full", "deterministic"):
+            raise CopprApiError(
+                "Review mode must be 'full' or 'deterministic'.",
+                status_code=400,
+                reason="bad_request",
+            )
+        norm_share = (share_mode or "private_token").strip().lower()
+        if norm_share not in ("private_token", "email_gated"):
+            raise CopprApiError(
+                "share_mode must be 'private_token' or 'email_gated'.",
+                status_code=400,
+                reason="bad_request",
+            )
+        path = Path(zip_path)
+        if not path.is_file():
+            raise CopprApiError(
+                f"KiCad project zip not found: {path}",
+                status_code=400,
+                reason="bad_zip",
+            )
+        size = path.stat().st_size
+        if size <= 0:
+            raise CopprApiError(
+                "KiCad project zip is empty.",
+                status_code=400,
+                reason="bad_zip",
+            )
+        if size > MAX_REVIEW_ZIP_BYTES:
+            raise CopprApiError(
+                f"KiCad project archive is {size / (1024 * 1024):.1f} MB, exceeding the "
+                f"{MAX_REVIEW_ZIP_BYTES // (1024 * 1024)} MB upload limit.",
+                status_code=413,
+                reason="body_too_large",
+            )
+        zip_bytes = path.read_bytes()
+        if len(zip_bytes) < 4 or not zip_bytes.startswith(b"PK"):
+            raise CopprApiError(
+                f"{path.name} is not a valid .zip archive.",
+                status_code=400,
+                reason="bad_zip",
+            )
+
+        fields: Dict[str, str] = {
+            "mode": norm_mode,
+            "include_hosted_page": "true" if include_hosted_page else "false",
+            "share_mode": norm_share,
+        }
+        if title and title.strip():
+            fields["title"] = title.strip()[:180]
+
+        body, content_type = _encode_multipart(
+            fields=fields,
+            file_field="file",
+            filename=path.name if path.name.lower().endswith(".zip") else "project.zip",
+            file_bytes=zip_bytes,
+            content_type="application/zip",
+        )
+        return self._request_json(
+            "POST",
+            "/v1/reviews",
+            body=body,
+            content_type=content_type,
+            allow_retry=False,
+            timeout_s=max(self.timeout_s, 120.0),
+        )
+
+    def list_reviews(self, *, limit: int = 50) -> Dict[str, Any]:
+        """GET /v1/reviews."""
+        return self._request_json(
+            "GET",
+            "/v1/reviews",
+            query={"limit": max(1, min(int(limit), 200))},
+        )
+
+    def get_review(self, review_id: str) -> Dict[str, Any]:
+        """GET /v1/reviews/{review_id}."""
+        rid = urllib.parse.quote((review_id or "").strip(), safe="")
+        return self._request_json("GET", f"/v1/reviews/{rid}")
+
+    def get_review_result(self, review_id: str) -> Dict[str, Any]:
+        """GET /v1/reviews/{review_id}/result (coppr.pcb_review_api_result/1)."""
+        rid = urllib.parse.quote((review_id or "").strip(), safe="")
+        return self._request_json("GET", f"/v1/reviews/{rid}/result")

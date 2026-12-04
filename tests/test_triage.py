@@ -3,25 +3,35 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from plugins.coppr_kicad.dialog import (
     format_cost_summary,
     format_fact_range,
+    format_finding_details,
     format_job_progress,
+    format_review_progress,
 )
 from plugins.coppr_kicad.plugin import CopprKiCadPlugin
 from plugins.coppr_kicad.triage import (
     extract_refdes_from_text,
+    parse_pcb_review_api_result_json,
     parse_triage_json,
     run_prefab_triage,
+    zip_kicad_project,
 )
 from scripts.build_pcm import build_pcm
-from tests.fixtures import sample_board_review_bundle_json, sample_prefab_triage_json
+from tests.fixtures import (
+    sample_board_review_bundle_json,
+    sample_pcb_review_api_result_json,
+    sample_prefab_triage_json,
+)
 
 
 class TriageAndPackagingTests(unittest.TestCase):
@@ -155,9 +165,171 @@ class TriageAndPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stats = build_pcm(Path(tmp))
             self.assertTrue(Path(stats["zip_path"]).is_file())
+            self.assertEqual(stats["version"], "1.1.0")
             self.assertEqual(len(stats["download_sha256"]), 64)
             self.assertGreater(stats["download_size"], 5000)
             self.assertGreater(stats["install_size"], stats["download_size"])
+
+    def test_zip_kicad_project_excludes_secrets_backups_caches_and_large_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "my_board"
+            proj.mkdir()
+            # Included design & library files
+            (proj / "my_board.kicad_pcb").write_text("(kicad_pcb (version 20241229))\n", encoding="utf-8")
+            (proj / "my_board.kicad_sch").write_text("(kicad_sch (version 20231120))\n", encoding="utf-8")
+            (proj / "my_board.kicad_pro").write_text("{}\n", encoding="utf-8")
+            (proj / "sym-lib-table").write_text("(sym_lib_table (version 7))\n", encoding="utf-8")
+            (proj / "fp-lib-table").write_text("(fp_lib_table (version 7))\n", encoding="utf-8")
+            (proj / "coppr.kicad_sym").write_text("(kicad_symbol_lib (version 20231120))\n", encoding="utf-8")
+            (proj / "coppr.pretty").mkdir()
+            (proj / "coppr.pretty" / "part.kicad_mod").write_text("(footprint \"part\")\n", encoding="utf-8")
+            (proj / "bom.csv").write_text("Ref,MPN\nU1,ESP32-S3-WROOM-1\n", encoding="utf-8")
+            (proj / "README.md").write_text("# My Board\n", encoding="utf-8")
+
+            # Strictly excluded directories & files
+            (proj / ".git").mkdir()
+            (proj / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (proj / "my_board-backups").mkdir()
+            (proj / "my_board-backups" / "old.kicad_pcb").write_text("old", encoding="utf-8")
+            (proj / "fp-info-cache").write_text("cache", encoding="utf-8")
+            (proj / "my_board.kicad_prl").write_text("{}", encoding="utf-8")
+            (proj / ".env").write_text("COPPR_API_KEY=cpr_secret\n", encoding="utf-8")
+            (proj / ".env.local").write_text("SECRET=1\n", encoding="utf-8")
+            (proj / "credentials.json").write_text('{"token":"abc"}', encoding="utf-8")
+            (proj / "config.json").write_text('{"api_key":"cpr_123"}', encoding="utf-8")
+            (proj / "deploy_secret.txt").write_text("topsecret", encoding="utf-8")
+            (proj / "private.key").write_text("PRIVATE KEY", encoding="utf-8")
+            # Oversized file (> max_file_bytes)
+            (proj / "huge_dump.csv").write_bytes(b"a" * 2048)
+
+            zpath, summary = zip_kicad_project(proj, max_file_bytes=1024)
+            try:
+                self.assertEqual(summary["board_name"], "my_board")
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    names = set(zf.namelist())
+                for expected in (
+                    "my_board.kicad_pcb",
+                    "my_board.kicad_sch",
+                    "my_board.kicad_pro",
+                    "sym-lib-table",
+                    "fp-lib-table",
+                    "coppr.kicad_sym",
+                    "coppr.pretty/part.kicad_mod",
+                    "bom.csv",
+                    "README.md",
+                ):
+                    self.assertIn(expected, names)
+                for forbidden in (
+                    ".git/config",
+                    "my_board-backups/old.kicad_pcb",
+                    "fp-info-cache",
+                    "my_board.kicad_prl",
+                    ".env",
+                    ".env.local",
+                    "credentials.json",
+                    "config.json",
+                    "deploy_secret.txt",
+                    "private.key",
+                    "huge_dump.csv",
+                ):
+                    self.assertNotIn(forbidden, names)
+                self.assertTrue(any("huge_dump.csv" in item for item in summary["skipped_large"]))
+            finally:
+                zpath.unlink(missing_ok=True)
+
+            # Directory without .kicad_pcb raises cleanly
+            empty_proj = Path(tmp) / "no_pcb"
+            empty_proj.mkdir()
+            (empty_proj / "notes.md").write_text("hello", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                zip_kicad_project(empty_proj)
+
+    def test_parse_pcb_review_api_result_and_formatters(self) -> None:
+        doc = sample_pcb_review_api_result_json()
+        report = parse_triage_json(doc)
+        self.assertEqual(report.schema, "coppr.pcb_review_api_result/1")
+        self.assertEqual(report.project, "sensor_node_rev_a")
+        self.assertEqual(report.verdict, "fix_before_fab")
+        self.assertEqual(report.review_id, "rev_a1b2c3d4e5f6789012345678")
+        self.assertEqual(report.hosted_report_url, "https://copprlab.com/r/sensor-node-rev-a-8f3c2a1b/?t=tok_demo")
+        self.assertEqual(report.tier_counts, {1: 1, 2: 1, 3: 1, 4: 1})
+
+        t1 = report.by_tier(1)[0]
+        self.assertTrue(t1.blocks)
+        self.assertEqual(t1.refdes, ["U1", "C4", "L2"])
+        self.assertEqual(t1.nets, ["VIN", "SW", "GND"])
+        self.assertEqual(t1.location_mm, {"x": 8.5, "y": 9.0, "layer": "F.Cu"})
+        self.assertIn("SYN-BUCK-2A", t1.source)
+        self.assertIn("Move C4 within 1 mm", t1.fix)
+
+        detail_txt = format_finding_details(t1)
+        self.assertIn("Location: (8.5, 9.0) mm on F.Cu", detail_txt)
+        self.assertIn("loop_area_mm2=18.4", detail_txt)
+        self.assertIn("max_loop_area_mm2=6.0", detail_txt)
+        self.assertIn("Recommended Fix: Move C4 within 1 mm", detail_txt)
+
+        pct, line = format_review_progress({
+            "status": "running",
+            "step": "analyzing",
+            "progress": {"step": "analyzing", "fraction": 0.45, "message": "Running Coppr PCB design review checks"},
+            "cost": {"total_usd": 0.025, "estimated": True},
+        })
+        self.assertEqual(pct, 45)
+        self.assertIn("analyzing", line)
+        self.assertIn("$0.0250", line)
+
+        # Direct parser entrypoint matches auto-detect
+        direct = parse_pcb_review_api_result_json(doc)
+        self.assertEqual(direct.hosted_report_url, report.hosted_report_url)
+
+    def test_pcm_registry_and_archive_metadata_conform_to_kicad_v1_schema(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        archive_meta = json.loads((root / "metadata.json").read_text(encoding="utf-8"))
+        reg_dir = root / "pcm-registry" / "com.copprlab.kicad"
+        reg_meta = json.loads((reg_dir / "metadata.json").read_text(encoding="utf-8"))
+        reg_icon = reg_dir / "icon.png"
+        res_icon = root / "resources" / "icon.png"
+
+        self.assertTrue(reg_icon.is_file())
+        self.assertEqual(reg_icon.read_bytes(), res_icon.read_bytes())
+
+        required_top = ("name", "description", "description_full", "identifier", "type", "author", "license", "resources", "versions")
+        for label, meta in (("archive", archive_meta), ("registry", reg_meta)):
+            self.assertEqual(meta["$schema"], "https://go.kicad.org/pcm/schemas/v1")
+            for key in required_top:
+                self.assertIn(key, meta, f"{label} metadata missing {key}")
+            self.assertRegex(meta["identifier"], r"^[a-zA-Z][-a-zA-Z0-9.]{0,98}[a-zA-Z0-9]$")
+            self.assertEqual(meta["type"], "plugin")
+            self.assertEqual(meta["license"], "MIT")
+            self.assertIn("name", meta["author"])
+            self.assertIn("contact", meta["author"])
+            for ck in meta["author"]["contact"]:
+                self.assertRegex(ck, r"^[a-z][-a-z0-9 ]{0,48}[a-z0-9]$")
+            for rk in meta["resources"]:
+                self.assertRegex(rk, r"^[a-zA-Z][-a-zA-Z0-9 ]{0,48}[a-zA-Z0-9]$")
+            for tag in meta.get("tags") or []:
+                self.assertRegex(tag, r"^[a-z][-a-z0-9]{0,48}[a-z0-9]$")
+            self.assertEqual(len(meta["tags"]), len(set(meta["tags"])))
+
+        # Archive metadata must NOT contain download_* or install_size
+        v_arch = archive_meta["versions"][0]
+        self.assertEqual(v_arch["version"], "1.1.0")
+        for forbidden in ("download_url", "download_sha256", "download_size", "install_size"):
+            self.assertNotIn(forbidden, v_arch)
+
+        # Registry v1.0.0 metadata MUST contain exact verified GitHub release asset details
+        v_reg = reg_meta["versions"][0]
+        self.assertEqual(v_reg["version"], "1.0.0")
+        self.assertEqual(v_reg["status"], "stable")
+        self.assertEqual(v_reg["kicad_version"], "8.0")
+        self.assertEqual(
+            v_reg["download_url"],
+            "https://github.com/Copprlab/coppr-kicad/releases/download/v1.0.0/coppr-kicad-1.0.0-pcm.zip",
+        )
+        self.assertEqual(v_reg["download_sha256"], "3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb")
+        self.assertRegex(v_reg["download_sha256"], r"^[a-f0-9]{64}$")
+        self.assertEqual(v_reg["download_size"], 50914)
+        self.assertEqual(v_reg["install_size"], 171459)
 
 
 if __name__ == "__main__":

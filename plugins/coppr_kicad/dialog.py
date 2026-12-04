@@ -25,11 +25,14 @@ from .importer import ImportResult, import_cloud_part, import_export_zip
 from .kicad_sym import infer_reference_prefix
 from .triage import (
     TIER_TITLES,
+    VERDICT_LABELS,
     TriageFinding,
     TriageReport,
     discover_copper_cli,
     load_triage_file,
+    parse_pcb_review_api_result_json,
     run_prefab_triage,
+    zip_kicad_project,
 )
 from .version import CONSOLE_URL, DEFAULT_API_URL, DEFAULT_LIB_NAME, PLUGIN_NAME, WEBSITE_URL, __version__
 
@@ -118,6 +121,77 @@ def format_job_progress(job: Dict[str, Any]) -> tuple[int, str]:
     if status == "failed" and job.get("error"):
         bits.append(f"Error: {job['error']}")
     return pct, "  |  ".join(bits)
+
+
+REVIEW_MODE_CHOICES = [
+    "Coppr Cloud (Full)",
+    "Coppr Cloud (Fast Deterministic)",
+    "Local CLI (Offline)",
+]
+
+
+def format_review_progress(review: Dict[str, Any]) -> tuple[int, str]:
+    """Return (percent_0_100, status_line) for a Cloud PCB Review status dict."""
+    status = str(review.get("status") or "unknown")
+    progress = review.get("progress") if isinstance(review.get("progress"), dict) else {}
+    frac = progress.get("fraction")
+    if status == "succeeded":
+        pct = 100
+    elif isinstance(frac, (int, float)):
+        pct = max(0, min(100, int(round(float(frac) * 100))))
+    else:
+        pct = 0
+
+    step = review.get("step") or progress.get("step") or "-"
+    msg = str(progress.get("message") or "").strip()
+    bits = [f"Status: {status}", f"Step: {step}"]
+    if msg:
+        bits.append(msg)
+    verdict = str(review.get("verdict") or "").strip().lower()
+    if verdict:
+        bits.append(f"Verdict: {VERDICT_LABELS.get(verdict, verdict.upper())}")
+    cost_str = format_cost_summary(review.get("cost"))
+    if cost_str != "-":
+        bits.append(f"Cost: {cost_str}")
+    if status == "failed" and review.get("error"):
+        bits.append(f"Error: {review['error']}")
+    return pct, "  |  ".join(bits)
+
+
+def format_finding_details(finding: TriageFinding) -> str:
+    """Format a TriageFinding with evidence, coordinates, nets, and recommended fix."""
+    tier_desc = finding.tier_label or TIER_TITLES.get(finding.tier, "")
+    lines = [
+        f"Tier {finding.tier} ({tier_desc}) — {finding.code}",
+        f"Title: {finding.title}",
+    ]
+    if finding.detail and finding.detail != finding.title:
+        lines.append(f"Summary: {finding.detail}")
+    if finding.source:
+        lines.append(f"Source: {finding.source}")
+    if isinstance(finding.location_mm, dict) and "x" in finding.location_mm and "y" in finding.location_mm:
+        layer = finding.location_mm.get("layer") or "F.Cu"
+        lines.append(
+            f"Location: ({finding.location_mm['x']}, {finding.location_mm['y']}) mm on {layer}"
+        )
+    if isinstance(finding.evidence, dict):
+        measured = finding.evidence.get("measured")
+        limit = finding.evidence.get("limit")
+        if isinstance(measured, dict) and measured:
+            m_txt = ", ".join(f"{k}={v}" for k, v in measured.items())
+            lines.append(f"Measured: {m_txt}")
+        if isinstance(limit, dict) and limit:
+            l_txt = ", ".join(f"{k}={v}" for k, v in limit.items())
+            lines.append(f"Limit: {l_txt}")
+    if finding.risk and finding.risk != finding.detail:
+        lines.append(f"Risk: {finding.risk}")
+    if finding.fix:
+        lines.append(f"Recommended Fix: {finding.fix}")
+    if finding.refdes:
+        lines.append(f"Components: {', '.join(finding.refdes)}")
+    if finding.nets:
+        lines.append(f"Nets: {', '.join(finding.nets)}")
+    return "\n".join(lines)
 
 
 if wx is not None:
@@ -328,12 +402,16 @@ if wx is not None:
             # Tab 3 state
             self._triage_report: Optional[TriageReport] = None
             self._visible_findings: List[TriageFinding] = []
+            self._active_review_id: Optional[str] = None
+            self._review_poll_timer = wx.Timer(self)
+            self.Bind(wx.EVT_TIMER, self._on_review_poll_timer, self._review_poll_timer)
 
             self.Bind(wx.EVT_CLOSE, self._on_close)
 
             self._build_ui()
             self._refresh_header_status()
             self._refresh_cli_status()
+            self._select_default_review_mode()
             self.CentreOnParent()
 
         # -- Lifecycle & thread-safe helpers ----------------------------------
@@ -342,6 +420,8 @@ if wx is not None:
             self._closed = True
             if self._poll_timer.IsRunning():
                 self._poll_timer.Stop()
+            if self._review_poll_timer.IsRunning():
+                self._review_poll_timer.Stop()
             event.Skip()
 
         def _safe_ui(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
@@ -1084,31 +1164,40 @@ if wx is not None:
                 f"Placed {placed['reference']} ({placed['footprint']}) at ({x_mm:.2f}, {y_mm:.2f}) mm."
             )
 
-        # -- Tab 3: Pre-Fab Triage --------------------------------------------
+        # -- Tab 3: Pre-Fab Triage (Cloud PCB Review & Local CLI) -------------
 
         def _build_triage_tab(self, parent: wx.Window) -> wx.Panel:
             tab = wx.Panel(parent)
             sizer = wx.BoxSizer(wx.VERTICAL)
 
             top_row = wx.BoxSizer(wx.HORIZONTAL)
+            top_row.Add(wx.StaticText(tab, label="Review Mode:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            self._review_mode_choice = wx.Choice(tab, choices=REVIEW_MODE_CHOICES)
+            self._review_mode_choice.SetSelection(0)
+            self._review_mode_choice.Bind(wx.EVT_CHOICE, lambda _e: self._refresh_cli_status())
             self._run_triage_btn = wx.Button(tab, label="Run Pre-Fab Triage")
             self._run_triage_btn.Bind(wx.EVT_BUTTON, self._on_run_triage)
             self._open_triage_btn = wx.Button(tab, label="Open Triage JSON...")
             self._open_triage_btn.Bind(wx.EVT_BUTTON, self._on_open_triage_json)
-            self._cli_status_lbl = wx.StaticText(tab, label="")
+            top_row.Add(self._review_mode_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
             top_row.Add(self._run_triage_btn, 0, wx.RIGHT, 8)
-            top_row.Add(self._open_triage_btn, 0, wx.RIGHT, 12)
-            top_row.Add(self._cli_status_lbl, 1, wx.ALIGN_CENTER_VERTICAL)
+            top_row.Add(self._open_triage_btn, 0)
             sizer.Add(top_row, 0, wx.EXPAND | wx.ALL, 8)
 
-            # Tier filters + summary
+            # Mode/CLI status & live Cloud Review progress bar
+            self._cli_status_lbl = wx.StaticText(tab, label="")
+            self._review_gauge = wx.Gauge(tab, range=100, size=(-1, 14))
+            sizer.Add(self._cli_status_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+            sizer.Add(self._review_gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+
+            # Tier filters
             filt_row = wx.BoxSizer(wx.HORIZONTAL)
             self._tier_cbs: Dict[int, wx.CheckBox] = {}
             for tier_num, label in (
                 (1, "Tier 1: Board-killers"),
                 (2, "Tier 2: High-risk"),
                 (3, "Tier 3: Advisories"),
-                (4, "Tier 4: Not verified"),
+                (4, "Tier 4: Info / Not verified"),
             ):
                 cb = wx.CheckBox(tab, label=label)
                 cb.SetValue(True)
@@ -1119,7 +1208,7 @@ if wx is not None:
 
             self._triage_summary_lbl = wx.StaticText(
                 tab,
-                label="Run Pre-Fab Triage on the active KiCad project to inspect source-cited findings.",
+                label="Run Cloud PCB Review (no local CLI required) or Local CLI Pre-Fab Triage on your active KiCad project.",
             )
             sizer.Add(self._triage_summary_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
 
@@ -1142,34 +1231,71 @@ if wx is not None:
             self._triage_detail_txt = wx.TextCtrl(
                 tab,
                 style=wx.TE_MULTILINE | wx.TE_READONLY,
-                size=(-1, 110),
+                size=(-1, 115),
             )
             sizer.Add(self._triage_detail_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
-            # Focus button row
+            # Focus & Hosted Coppr Page button row
             focus_row = wx.BoxSizer(wx.HORIZONTAL)
             self._focus_ref_btn = wx.Button(tab, label="Focus Component in PCB")
             self._focus_ref_btn.Disable()
             self._focus_ref_btn.Bind(wx.EVT_BUTTON, self._on_focus_selected_refdes)
+            self._open_hosted_btn = wx.Button(tab, label="Open Hosted Coppr Page")
+            self._open_hosted_btn.Disable()
+            self._open_hosted_btn.SetToolTip("Opens the interactive hosted Coppr Page report in your browser when available.")
+            self._open_hosted_btn.Bind(wx.EVT_BUTTON, self._on_open_hosted_page)
             install_btn = wx.Button(tab, label="Get Coppr CLI (copprlab.com)")
             install_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(WEBSITE_URL))
             focus_row.Add(self._focus_ref_btn, 0, wx.RIGHT, 8)
+            focus_row.Add(self._open_hosted_btn, 0, wx.RIGHT, 8)
             focus_row.Add(install_btn, 0)
             sizer.Add(focus_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
             tab.SetSizer(sizer)
             return tab
 
+        def _select_default_review_mode(self) -> None:
+            if self._config.api_key:
+                self._review_mode_choice.SetSelection(0)  # Coppr Cloud (Full)
+            elif discover_copper_cli(self._config.copper_cli_path) is not None:
+                self._review_mode_choice.SetSelection(2)  # Local CLI (Offline)
+            else:
+                self._review_mode_choice.SetSelection(0)  # Coppr Cloud (Full)
+            self._refresh_cli_status()
+
+        def _selected_review_mode(self) -> str:
+            sel = self._review_mode_choice.GetSelection()
+            if sel == 0:
+                return "cloud_full"
+            if sel == 1:
+                return "cloud_deterministic"
+            return "local_cli"
+
         def _refresh_cli_status(self) -> None:
+            mode = self._selected_review_mode()
+            if mode in ("cloud_full", "cloud_deterministic"):
+                label = "Full AI + Deterministic" if mode == "cloud_full" else "Fast Deterministic"
+                if self._config.api_key:
+                    self._cli_status_lbl.SetLabel(
+                        f"Coppr Cloud PCB Review ({label}) ready — no local CLI required."
+                    )
+                else:
+                    self._cli_status_lbl.SetLabel(
+                        "Coppr Cloud PCB Review requires an API key — configure one in Settings..."
+                    )
+                return
             cli = discover_copper_cli(self._config.copper_cli_path)
             if cli is not None:
-                self._cli_status_lbl.SetLabel(f"Coppr CLI: {cli}")
+                self._cli_status_lbl.SetLabel(f"Local Coppr CLI: {cli}")
             else:
-                self._cli_status_lbl.SetLabel("Coppr CLI not found on PATH (configure in Settings or install at copprlab.com)")
+                self._cli_status_lbl.SetLabel(
+                    "Local Coppr CLI not found on PATH (switch to Coppr Cloud mode or install at copprlab.com)"
+                )
 
         def _display_triage_report(self, report: TriageReport) -> None:
             self._triage_report = report
             self._triage_summary_lbl.SetLabel(f"{report.project}  —  {report.summary}")
+            self._open_hosted_btn.Enable(bool(report.hosted_report_url))
             self._render_triage_table()
 
         def _render_triage_table(self) -> None:
@@ -1204,18 +1330,7 @@ if wx is not None:
             if finding is None:
                 self._focus_ref_btn.Disable()
                 return
-            lines = [
-                f"Tier {finding.tier} ({TIER_TITLES.get(finding.tier, '')}) — {finding.code}",
-                f"Finding: {finding.detail}",
-                f"Source: {finding.source}",
-            ]
-            if finding.risk:
-                lines.append(f"Risk: {finding.risk}")
-            if finding.fix:
-                lines.append(f"Fix: {finding.fix}")
-            if finding.refdes:
-                lines.append(f"Components: {', '.join(finding.refdes)}")
-            self._triage_detail_txt.SetValue("\n".join(lines))
+            self._triage_detail_txt.SetValue(format_finding_details(finding))
             self._focus_ref_btn.Enable(bool(finding.refdes and self._board is not None))
 
             # Clicking a finding with a refdes highlights it immediately when a board is open
@@ -1235,19 +1350,32 @@ if wx is not None:
                     return
             self._set_status(f"None of {', '.join(finding.refdes)} found on the open board.")
 
+        def _on_open_hosted_page(self, _event: Any) -> None:
+            if self._triage_report and self._triage_report.hosted_report_url:
+                webbrowser.open(self._triage_report.hosted_report_url)
+
         def _on_run_triage(self, _event: Any) -> None:
             proj_dir = self._resolve_project_dir(prompt_if_missing=True)
             if proj_dir is None:
                 return
+            mode = self._selected_review_mode()
+            if mode in ("cloud_full", "cloud_deterministic"):
+                self._start_cloud_review(
+                    proj_dir,
+                    api_mode="full" if mode == "cloud_full" else "deterministic",
+                )
+                return
+
             self._run_triage_btn.Disable()
-            self._set_status(f"Running Coppr Pre-Fab Triage on {proj_dir.name}...")
+            self._review_gauge.SetValue(0)
+            self._set_status(f"Running local Coppr CLI Pre-Fab Triage on {proj_dir.name}...")
 
             cli_cfg = self._config.copper_cli_path
 
             def on_ok(res: Any) -> None:
                 self._run_triage_btn.Enable()
                 if not res.available:
-                    self._set_status("Coppr CLI not installed.")
+                    self._set_status("Local Coppr CLI not installed.")
                     wx.MessageBox(res.install_hint, "Coppr CLI Not Found", wx.OK | wx.ICON_INFORMATION, parent=self)
                     return
                 if res.error:
@@ -1255,6 +1383,7 @@ if wx is not None:
                     wx.MessageBox(res.error, "Pre-Fab Triage Error", wx.OK | wx.ICON_ERROR, parent=self)
                     return
                 if res.report is not None:
+                    self._review_gauge.SetValue(100)
                     self._display_triage_report(res.report)
                     self._set_status(f"Pre-Fab Triage complete: {res.report.summary}")
 
@@ -1270,10 +1399,123 @@ if wx is not None:
                 on_err,
             )
 
+        def _start_cloud_review(self, proj_dir: Path, *, api_mode: str) -> None:
+            if not self._config.api_key:
+                wx.MessageBox(
+                    f"Configure a Coppr API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
+                    PLUGIN_NAME,
+                    wx.OK | wx.ICON_INFORMATION,
+                    parent=self,
+                )
+                return
+
+            if self._review_poll_timer.IsRunning():
+                self._review_poll_timer.Stop()
+            self._active_review_id = None
+            self._run_triage_btn.Disable()
+            self._open_hosted_btn.Disable()
+            self._review_gauge.SetValue(5)
+            self._cli_status_lbl.SetLabel(f"Packaging {proj_dir.name} and uploading to Coppr Cloud...")
+            self._set_status(f"Uploading {proj_dir.name} for Coppr Cloud Review ({api_mode})...")
+
+            def task() -> Dict[str, Any]:
+                zip_path, zip_summary = zip_kicad_project(proj_dir)
+                try:
+                    accepted = self._api_client().submit_review(
+                        zip_path,
+                        mode=api_mode,
+                        title=zip_summary.get("board_name") or proj_dir.name,
+                        include_hosted_page=True,
+                        share_mode="private_token",
+                    )
+                finally:
+                    zip_path.unlink(missing_ok=True)
+                return {"accepted": accepted, "zip_summary": zip_summary}
+
+            def on_ok(payload: Dict[str, Any]) -> None:
+                accepted = payload["accepted"]
+                zip_summary = payload["zip_summary"]
+                rid = str(accepted.get("review_id") or "")
+                self._active_review_id = rid
+                self._review_gauge.SetValue(10)
+                self._cli_status_lbl.SetLabel(
+                    f"Review {rid[:16]} queued ({zip_summary['file_count']} files uploaded)..."
+                )
+                self._set_status(f"Cloud PCB Review queued ({rid}). Polling progress...")
+                if rid:
+                    self._poll_active_review()
+                    if not self._review_poll_timer.IsRunning():
+                        self._review_poll_timer.Start(2500)
+                else:
+                    self._run_triage_btn.Enable()
+
+            def on_err(exc: Exception) -> None:
+                self._run_triage_btn.Enable()
+                self._review_gauge.SetValue(0)
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._cli_status_lbl.SetLabel(msg)
+                self._set_status(msg)
+                wx.MessageBox(msg, "Cloud PCB Review Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("submit-review", task, on_ok, on_err)
+
+        def _on_review_poll_timer(self, _event: Any) -> None:
+            if not self._active_review_id:
+                self._review_poll_timer.Stop()
+                return
+            self._poll_active_review()
+
+        def _poll_active_review(self) -> None:
+            rid = self._active_review_id
+            if not rid:
+                return
+
+            def task() -> Dict[str, Any]:
+                client = self._api_client()
+                status_obj = client.get_review(rid)
+                result_obj = None
+                if str(status_obj.get("status") or "") == "succeeded":
+                    result_obj = client.get_review_result(rid)
+                return {"status": status_obj, "result": result_obj}
+
+            def on_ok(bundle: Dict[str, Any]) -> None:
+                if rid != self._active_review_id:
+                    return
+                st = bundle["status"]
+                pct, line = format_review_progress(st)
+                self._review_gauge.SetValue(pct)
+                self._cli_status_lbl.SetLabel(line)
+
+                state = str(st.get("status") or "")
+                if state == "succeeded" and isinstance(bundle.get("result"), dict):
+                    if self._review_poll_timer.IsRunning():
+                        self._review_poll_timer.Stop()
+                    self._run_triage_btn.Enable()
+                    report = parse_pcb_review_api_result_json(bundle["result"])
+                    self._display_triage_report(report)
+                    self._set_status(f"Cloud PCB Review complete: {report.summary}")
+                elif state == "failed":
+                    if self._review_poll_timer.IsRunning():
+                        self._review_poll_timer.Stop()
+                    self._run_triage_btn.Enable()
+                    err = str(st.get("error") or "Cloud PCB Review failed.")
+                    self._set_status(err)
+                    wx.MessageBox(err, "Cloud PCB Review Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            def on_err(exc: Exception) -> None:
+                if self._review_poll_timer.IsRunning():
+                    self._review_poll_timer.Stop()
+                self._run_triage_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._cli_status_lbl.SetLabel(msg)
+                self._set_status(msg)
+
+            self._run_async("poll-review", task, on_ok, on_err)
+
         def _on_open_triage_json(self, _event: Any) -> None:
             with wx.FileDialog(
                 self,
-                "Open Coppr Pre-Fab Triage or Board Review JSON",
+                "Open Coppr Pre-Fab Triage or Cloud Review JSON",
                 wildcard="JSON files (*.json)|*.json|All files (*.*)|*.*",
                 style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
             ) as dlg:
@@ -1293,6 +1535,7 @@ if wx is not None:
         def _on_open_settings(self, _event: Any) -> None:
             with SettingsDialog(self, self._config) as dlg:
                 if dlg.ShowModal() == wx.ID_OK:
+                    had_key = bool(self._config.api_key)
                     self._config = dlg.updated_config
                     try:
                         save_config(self._config, self._config_path)
@@ -1305,5 +1548,8 @@ if wx is not None:
                         )
                         return
                     self._refresh_header_status()
-                    self._refresh_cli_status()
+                    if not had_key and self._config.api_key:
+                        self._select_default_review_mode()
+                    else:
+                        self._refresh_cli_status()
                     self._set_status("Settings saved.")

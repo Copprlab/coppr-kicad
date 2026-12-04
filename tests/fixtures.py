@@ -550,3 +550,128 @@ def sample_board_review_bundle_json() -> Dict[str, Any]:
         },
         "visuals": {},
     }
+
+
+def sample_pcb_review_api_result_json() -> Dict[str, Any]:
+    """Authentic coppr.pcb_review_api_result/1 payload matching service/reviews.py."""
+    return {
+        "schema": "coppr.pcb_review_api_result/1",
+        "review_id": "rev_a1b2c3d4e5f6789012345678",
+        "board_name": "sensor_node_rev_a",
+        "verdict": "fix_before_fab",
+        "summary": "Two layout problems should be fixed before fabrication.",
+        "counts": {
+            "board_killers": 1,
+            "high_risk": 1,
+            "medium": 1,
+            "info": 0,
+            "rule_errors": 0,
+            "total": 3,
+        },
+        "board": {
+            "width_mm": 50.0,
+            "height_mm": 40.0,
+            "layers": 4,
+            "thickness_mm": 1.6,
+            "kicad_version": "9.0.9",
+            "component_count": 24,
+            "net_count": 16,
+        },
+        "hosted_report": {
+            "url": "https://copprlab.com/r/sensor-node-rev-a-8f3c2a1b/?t=tok_demo",
+            "share_mode": "private_token",
+            "expires_at": "2026-12-11T04:00:00Z",
+            "markdown_url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678/report.md",
+            "pdf_url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678/report.pdf",
+            "bundle_url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678/bundle.zip",
+        },
+        "overview_visuals": [
+            {
+                "id": "overview_top",
+                "kind": "board_overview_annotated",
+                "side": "top",
+                "url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678/assets/top_annotated.png",
+                "mime_type": "image/png",
+                "width": 1200,
+                "height": 900,
+                "alt": "sensor_node_rev_a annotated top board overview",
+            }
+        ],
+        "findings": [
+            {
+                "id": "review.power.buck.hot_loop",
+                "tier": 1,
+                "tier_label": "board_killer",
+                "category": "power_wcca",
+                "title": "Buck converter input loop area is too large",
+                "summary": "Input capacitor C4 sits 6.1 mm from U1 VIN, enclosing 18.4 mm^2 against a 6 mm^2 target.",
+                "recommended_fix": "Move C4 within 1 mm of U1 pin 3 on F.Cu with dual GND return vias.",
+                "components": ["U1", "C4", "L2"],
+                "nets": ["VIN", "SW", "GND"],
+                "location_mm": {"x": 8.5, "y": 9.0, "layer": "F.Cu"},
+                "evidence": {
+                    "source_type": "coppr_cloud",
+                    "citation": "Coppr Cloud · SYN-BUCK-2A · part revision 9002 · p. 21 · Layout example",
+                    "measured": {"loop_area_mm2": 18.4, "cap_distance_mm": 6.1},
+                    "limit": {"max_loop_area_mm2": 6.0, "source": "Datasheet layout guideline"},
+                },
+                "visuals": [
+                    {
+                        "id": "fig_review_power_buck_hot_loop_crop",
+                        "kind": "pcb_crop_annotated",
+                        "url": "/v1/reviews/rev_a1b2c3d4e5f6789012345678/assets/fig_review_power_buck_hot_loop_crop.png",
+                        "mime_type": "image/png",
+                        "width": 480,
+                        "height": 360,
+                        "alt": "Annotated PCB crop",
+                    }
+                ],
+            },
+            {
+                "id": "review.thermal.exposed_pad_vias",
+                "tier": 2,
+                "tier_label": "high_risk",
+                "category": "footprint_mechanical",
+                "title": "Exposed pad on U1 lacks thermal vias",
+                "summary": "Zero thermal vias under U1 thermal pad.",
+                "recommended_fix": "Add a 3x3 grid of 0.3 mm thermal vias under U1.",
+                "components": ["U1"],
+                "nets": ["GND"],
+                "location_mm": {"x": 100.0, "y": 100.0, "layer": "F.Cu"},
+                "evidence": {
+                    "source_type": "datasheet",
+                    "citation": "Datasheet p. 18",
+                    "measured": {"via_count": 0},
+                    "limit": {"min_via_count": 4},
+                },
+                "visuals": [],
+            },
+            {
+                "id": "dfm.silkscreen_height",
+                "tier": 3,
+                "tier_label": "medium",
+                "category": "dfm_jlcpcb",
+                "title": "Silkscreen text height below 0.8 mm on R4",
+                "summary": "Silkscreen text height is 0.6 mm on R4.",
+                "recommended_fix": "Increase R4 silkscreen text height to >= 0.8 mm.",
+                "components": ["R4"],
+                "nets": [],
+                "location_mm": None,
+                "evidence": {
+                    "source_type": "design_rule",
+                    "citation": "JLCPCB DFM process window",
+                    "measured": {"height_mm": 0.6},
+                    "limit": {"min_height_mm": 0.8},
+                },
+                "visuals": [],
+            },
+        ],
+        "not_checked": [
+            {
+                "area": "footprint.pad_overlay",
+                "subject": "L2 (NRS4018T2R2MDGJ)",
+                "reason": "The part has no validated Cloud land pattern yet.",
+                "remedy": "Publish the datasheet land pattern in Coppr Cloud and re-run the review.",
+            }
+        ],
+    }

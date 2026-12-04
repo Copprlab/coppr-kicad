@@ -100,6 +100,8 @@ def main() -> int:
         importer_mod = importlib.import_module("com_copprlab_kicad.coppr_kicad.importer")
         pcb_bridge_mod = importlib.import_module("com_copprlab_kicad.coppr_kicad.pcb_bridge")
         dialog_mod = importlib.import_module("com_copprlab_kicad.coppr_kicad.dialog")
+        triage_mod = importlib.import_module("com_copprlab_kicad.coppr_kicad.triage")
+        api_mod = importlib.import_module("com_copprlab_kicad.coppr_kicad.api")
 
         # ---- Test A: kicad-cli sym export svg + sym upgrade on 3 real parts + all 12 pin types
         kicad_sym_mod = importlib.import_module("com_copprlab_kicad.coppr_kicad.kicad_sym")
@@ -269,6 +271,100 @@ def main() -> int:
             "wx_api_symbols_verified": len(wx_attrs),
             "wx_gui_instantiated": gui_tested,
         }
+
+        # ---- Test E (v1.1.0): Real KiCad board zip -> mock Cloud Review API -> parse -> focus_reference
+        import http.server
+        import socketserver
+        import threading
+        from tests.fixtures import sample_pcb_review_api_result_json
+
+        # Plant forbidden files inside proj_b to verify zip_kicad_project excludes them
+        (proj_b / ".env").write_text("SECRET=never_upload\n", encoding="utf-8")
+        (proj_b / ".git").mkdir(exist_ok=True)
+        (proj_b / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (proj_b / "fp-info-cache").write_text("cache", encoding="utf-8")
+
+        review_zip, zip_summary = triage_mod.zip_kicad_project(proj_b)
+        try:
+            with zipfile.ZipFile(review_zip, "r") as zf:
+                archived_names = set(zf.namelist())
+            if "test_board.kicad_pcb" not in archived_names:
+                raise AssertionError(f"test_board.kicad_pcb missing from review zip: {archived_names}")
+            for bad in (".env", ".git/HEAD", "fp-info-cache"):
+                if bad in archived_names:
+                    raise AssertionError(f"Forbidden file leaked into review zip: {bad}")
+
+            review_doc = sample_pcb_review_api_result_json()
+
+            class _ReviewHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):  # noqa: A002
+                    pass
+
+                def _json(self, code, obj):
+                    raw = json.dumps(obj).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self):  # noqa: N802
+                    cl = int(self.headers.get("Content-Length") or 0)
+                    _ = self.rfile.read(cl)
+                    self._json(202, {
+                        "review_id": review_doc["review_id"],
+                        "status": "queued",
+                        "poll_url": f"/v1/reviews/{review_doc['review_id']}",
+                        "result_url": f"/v1/reviews/{review_doc['review_id']}/result",
+                    })
+
+                def do_GET(self):  # noqa: N802
+                    if self.path.endswith("/result"):
+                        self._json(200, review_doc)
+                    else:
+                        self._json(200, {
+                            "review_id": review_doc["review_id"],
+                            "status": "succeeded",
+                            "step": "done",
+                            "progress": {"step": "done", "fraction": 1.0, "message": "Review complete"},
+                            "verdict": review_doc["verdict"],
+                            "hosted_report": review_doc["hosted_report"],
+                        })
+
+            srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _ReviewHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                client = api_mod.CopprApiClient(f"http://127.0.0.1:{port}", "cpr_e2e_test_key")
+                acc = client.submit_review(review_zip, mode="full", title="test_board")
+                st = client.get_review(acc["review_id"])
+                res_json = client.get_review_result(acc["review_id"])
+                parsed_report = triage_mod.parse_pcb_review_api_result_json(res_json)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            if not parsed_report.hosted_report_url or not parsed_report.hosted_report_url.startswith("https://"):
+                raise AssertionError(f"Missing hosted_report_url: {parsed_report.hosted_report_url}")
+            # Verify click-to-focus on first finding component ("U1") on real pcbnew.BOARD
+            target_ref = parsed_report.by_tier(1)[0].refdes[0]
+            if not pcb_bridge_mod.focus_reference(reloaded, target_ref):
+                raise AssertionError(f"focus_reference failed for Cloud review ref {target_ref}")
+            if not reloaded.FindFootprintByReference(target_ref).IsSelected():
+                raise AssertionError(f"{target_ref} not selected after Cloud review focus_reference")
+
+            report["tests"]["test_e_cloud_review_e2e"] = {
+                "passed": True,
+                "zip_file_count": zip_summary["file_count"],
+                "board_name": zip_summary["board_name"],
+                "verdict": parsed_report.verdict,
+                "hosted_report_url": parsed_report.hosted_report_url,
+                "focused_ref": target_ref,
+                "tier_counts": parsed_report.tier_counts,
+            }
+        finally:
+            review_zip.unlink(missing_ok=True)
 
     print(json.dumps(report, indent=2))
     return 0
