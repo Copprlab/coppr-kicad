@@ -165,7 +165,7 @@ class TriageAndPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stats = build_pcm(Path(tmp))
             self.assertTrue(Path(stats["zip_path"]).is_file())
-            self.assertEqual(stats["version"], "1.1.0")
+            self.assertEqual(stats["version"], "1.2.0")
             self.assertEqual(len(stats["download_sha256"]), 64)
             self.assertGreater(stats["download_size"], 5000)
             self.assertGreater(stats["install_size"], stats["download_size"])
@@ -313,13 +313,29 @@ class TriageAndPackagingTests(unittest.TestCase):
 
         # Archive metadata must NOT contain download_* or install_size
         v_arch = archive_meta["versions"][0]
-        self.assertEqual(v_arch["version"], "1.1.0")
+        self.assertEqual(v_arch["version"], "1.2.0")
         for forbidden in ("download_url", "download_sha256", "download_size", "install_size"):
             self.assertNotIn(forbidden, v_arch)
 
         # Registry metadata MUST contain exact verified GitHub release asset details
-        # Latest (v1.1.0) matches deterministic build_pcm() output
-        v_reg_110 = reg_meta["versions"][0]
+        # Latest (v1.2.0) matches deterministic build_pcm() output
+        with tempfile.TemporaryDirectory() as tmp:
+            built = build_pcm(Path(tmp))
+        v_reg_120 = reg_meta["versions"][0]
+        self.assertEqual(v_reg_120["version"], "1.2.0")
+        self.assertEqual(v_reg_120["status"], "stable")
+        self.assertEqual(v_reg_120["kicad_version"], "8.0")
+        self.assertEqual(
+            v_reg_120["download_url"],
+            "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.0/coppr-kicad-1.2.0-pcm.zip",
+        )
+        self.assertEqual(v_reg_120["download_sha256"], built["download_sha256"])
+        self.assertRegex(v_reg_120["download_sha256"], r"^[a-f0-9]{64}$")
+        self.assertEqual(v_reg_120["download_size"], built["download_size"])
+        self.assertEqual(v_reg_120["install_size"], built["install_size"])
+
+        # Published v1.1.0 entry preserved intact below v1.2.0
+        v_reg_110 = reg_meta["versions"][1]
         self.assertEqual(v_reg_110["version"], "1.1.0")
         self.assertEqual(v_reg_110["status"], "stable")
         self.assertEqual(v_reg_110["kicad_version"], "8.0")
@@ -336,7 +352,7 @@ class TriageAndPackagingTests(unittest.TestCase):
         self.assertEqual(v_reg_110["install_size"], 202668)
 
         # Published v1.0.0 entry preserved intact below v1.1.0
-        v_reg_100 = reg_meta["versions"][1]
+        v_reg_100 = reg_meta["versions"][2]
         self.assertEqual(v_reg_100["version"], "1.0.0")
         self.assertEqual(v_reg_100["status"], "stable")
         self.assertEqual(v_reg_100["kicad_version"], "8.0")

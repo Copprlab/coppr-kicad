@@ -10,11 +10,11 @@
    - Add clean, logically grouped `.kicad_sym` schematic symbols directly to your KiCad project (`<project>/coppr.kicad_sym`) with automatic idempotent `sym-lib-table` registration.
    - Honest engineering guard: never fabricates or guesses footprints when a Cloud part lacks land-pattern geometry.
 
-2. **Parse Datasheet**
+2. **Parse Datasheet & Optional Split-Pane Inspector**
    - Upload a local PDF datasheet (up to 40 MB) or submit a manufacturer datasheet URL to `https://api.copprlab.com` (`POST /v1/jobs`).
-   - Track live 5-stage pipeline progress (`ingest` -> `extract || figures` -> `verify` -> `package_geometry`) and model-free parse cost (`GET /v1/jobs/{id}`, `/live`, `/cost`).
-   - Browse recent organization parse jobs (`GET /v1/jobs`) and import finished exports (`GET /v1/jobs/{id}/export`) directly into `<project>/coppr.kicad_sym`, `<project>/coppr.pretty/`, and `<project>/coppr_parts/<mpn>/`.
-   - Place imported footprints directly onto the open board in `pcbnew`.
+   - Track live 5-stage pipeline progress (`ingest` -> `extract || figures` -> `verify` -> `package_geometry`), `$0.00` cached hits (`Coppr Cloud` / `Parse Cache`), and model-free parse cost (`GET /v1/jobs/{id}`, `/live`, `/cost`).
+   - Click **Inspect Datasheet & Verification...** to open an optional Playground-style split-pane inspector: view real rendered datasheet pages on the left with live copper bounding-box citation highlights, browse Specs, Pinout, 481-Check Verification evidence/formulas, Package & Footprint draft guards, and Orderables on the right, trigger **Re-verify Unverified** (`POST /v1/jobs/{id}/reverify`), or jump straight to **Open in Playground** in your browser.
+   - Import finished exports (`GET /v1/jobs/{id}/export`) directly into `<project>/coppr.kicad_sym`, `<project>/coppr.pretty/`, and `<project>/coppr_parts/<mpn>/`, and place imported footprints onto the open board in `pcbnew`.
 
 3. **Pre-Fab Triage & Cloud PCB Review**
    - Choose between three review modes directly inside Tab 3:
@@ -48,6 +48,9 @@ Captured directly from **KiCad 10.0.8** and `wxPython 4.2.3`:
 
 ### Tab 3 — Pre-Fab Triage & Live PCB Focus
 ![Coppr for KiCad Pre-Fab Triage tab beside KiCad 10 PCB Editor highlighting U3](docs/screenshots/04-prefab-triage.png)
+
+### Optional Split-Pane Datasheet & Verification Inspector
+![Coppr for KiCad split-pane Datasheet and Verification Inspector with live copper bounding-box highlight](docs/screenshots/05-datasheet-inspector.png)
 
 ## Installation
 

@@ -1,0 +1,513 @@
+"""Tests for v1.2.0 Datasheet Inspector model, coordinate projection, API asset/reverify/cache
+methods, theme helpers, and cross-platform wxPython AST symbol audit."""
+from __future__ import annotations
+
+import ast
+import http.server
+import json
+import socketserver
+import threading
+import unittest
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+from plugins.coppr_kicad.api import (
+    CopprApiClient,
+    CopprApiError,
+    format_cache_source,
+    is_cached_job,
+    playground_run_url,
+    validate_job_asset_path,
+)
+from plugins.coppr_kicad.dialog import format_cost_summary, format_job_progress
+from plugins.coppr_kicad.inspector_model import (
+    compute_fit_scale,
+    filter_verification_items,
+    format_job_cost_or_cache,
+    format_spec_value,
+    format_verification_detail,
+    normalize_bbox,
+    normalize_inspector_snapshot,
+    project_bbox_to_canvas,
+)
+from plugins.coppr_kicad.theme import (
+    PALETTE,
+    escape_wx_label,
+    icon_asset_path,
+    semantic_tone_for_status,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xff\xff?"
+    b"\x00\x05\xfe\x02\xfeA\xe2&\x05\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _sample_live_snapshot() -> Dict[str, Any]:
+    return {
+        "version": "live-v4-demo",
+        "job": {
+            "id": "job_9c4e1a2b8f01",
+            "status": "succeeded",
+            "step": "done",
+            "pages": 42,
+            "cached": False,
+            "cache_source": None,
+        },
+        "cost": {
+            "currency": "USD",
+            "total_usd": 0.0842,
+            "estimated": False,
+            "breakdown": {"analysis_usd": 0.0710, "document_ocr_usd": 0.0132},
+        },
+        "identity": {
+            "manufacturer": "Texas Instruments",
+            "mpn": "TPS54331DR",
+            "part_family": "power.regulator",
+            "category_label": "Power Regulator",
+            "models": ["TPS54331DR", "TPS54331DDA"],
+            "detected_mpns": ["TPS54331DR", "TPS54331DDA"],
+            "detected_packages": ["SOIC-8 (D)"],
+        },
+        "specs": [
+            {
+                "id": "spec:recommended_operating_conditions:001",
+                "section": "recommended_operating_conditions",
+                "parameter": "Input Voltage",
+                "symbol": "VIN",
+                "condition": "Operating range",
+                "min": 3.5,
+                "typ": None,
+                "max": 28.0,
+                "unit": "V",
+                "page": 5,
+                "bbox_norm": [0.10, 0.24, 0.90, 0.31],
+                "state": "verified",
+            },
+            {
+                "id": "spec:electrical_characteristics:002",
+                "section": "electrical_characteristics",
+                "parameter": "Switching Frequency",
+                "symbol": "fSW",
+                "condition": "TJ = 25 C",
+                "min": 510,
+                "typ": 570,
+                "max": 630,
+                "unit": "kHz",
+                "page": 6,
+                "bbox_norm": [0.10, 0.42, 0.90, 0.48],
+                "state": "needs_review",
+                "note": "Check tolerance footnote (1)",
+            },
+        ],
+        "pins": [
+            {
+                "number": "1",
+                "name": "BOOT",
+                "electrical_type": "passive",
+                "description": "Bootstrap capacitor node for high-side FET gate drive",
+                "package": "SOIC-8 (D)",
+                "page": 4,
+                "state": "verified",
+            },
+            {
+                "number": "2",
+                "name": "VIN",
+                "electrical_type": "power_in",
+                "description": "Input supply voltage, 3.5 V to 28 V",
+                "package": "SOIC-8 (D)",
+                "page": 4,
+                "state": "verified",
+            },
+        ],
+        "verification": {
+            "counts": {"verified": 84, "needs_review": 2, "withheld": 0, "rejected": 0, "pending": 0},
+            "items": [
+                {
+                    "id": "spec:recommended_operating_conditions:001",
+                    "kind": "spec_value",
+                    "section": "recommended_operating_conditions",
+                    "label": "Input Voltage",
+                    "verdict": "verified",
+                    "verified_by": "code",
+                    "verified_by_label": "Deterministic code checks",
+                    "page": 5,
+                    "source": {
+                        "page": 5,
+                        "table": "p5.tbl1",
+                        "table_title": "Table 6-3. Recommended Operating Conditions",
+                        "printed_line": "VIN | Input voltage | 3.5 | 28 | V",
+                        "value_summary": "3.5 to 28 V",
+                        "bbox_norm": [0.10, 0.24, 0.90, 0.31],
+                    },
+                    "checks": [
+                        {
+                            "check": "domain.min_typ_max",
+                            "status": "pass",
+                            "detail": "3.5 V <= 28.0 V",
+                            "formula": "min <= typ <= max",
+                        },
+                        {
+                            "check": "table.printed",
+                            "status": "pass",
+                            "detail": "Tokens matched verbatim in PDF text layer",
+                            "formula": "Exact token coverage",
+                        },
+                    ],
+                    "history": [{"round": 1, "outcome": "Verified deterministically"}],
+                    "detail": "All numeric and text-layer checks passed.",
+                },
+                {
+                    "id": "spec:electrical_characteristics:002",
+                    "kind": "spec_value",
+                    "section": "electrical_characteristics",
+                    "label": "Switching Frequency",
+                    "verdict": "needs_review",
+                    "verified_by_label": "Open verification check — review source",
+                    "page": 6,
+                    "source": {
+                        "page": 6,
+                        "table": "p6.tbl1",
+                        "table_title": "Table 6-5. Electrical Characteristics",
+                        "printed_line": "fSW | Switching frequency | 510 | 570 | 630 | kHz",
+                        "value_summary": "510 / 570 / 630 kHz",
+                        "bbox_norm": [0.10, 0.42, 0.90, 0.48],
+                    },
+                    "checks": [
+                        {
+                            "check": "table.footnote",
+                            "status": "needs_review",
+                            "detail": "Footnote (1) applies across -40 C to 125 C",
+                            "formula": "Condition scope check",
+                        }
+                    ],
+                    "history": [{"round": 1, "outcome": "Flagged footnote condition"}],
+                    "detail": "Footnote (1) condition requires confirmation.",
+                },
+                {
+                    "id": "pin:2",
+                    "kind": "pin",
+                    "label": "VIN",
+                    "verdict": "verified",
+                    "verified_by_label": "Deterministic code checks",
+                    "page": 4,
+                    "source": {
+                        "page": 4,
+                        "table": "p4.tbl1",
+                        "table_title": "Table 5-1. Pin Functions",
+                        "pin_number": "2",
+                        "bbox_norm": [0.08, 0.30, 0.92, 0.36],
+                    },
+                    "checks": [],
+                    "history": [],
+                },
+            ],
+        },
+        "package_geometry": {
+            "status": "done",
+            "packages": [
+                {
+                    "name": "SOIC-8 (D)",
+                    "drawing_id": "MPBG089A",
+                    "kind": "package_geometry",
+                    "page": 39,
+                    "crop_asset_url": "/v1/jobs/job_9c4e1a2b8f01/assets/package_geometry/soic8.png",
+                    "status": "verified",
+                    "body": {"length_mm": 4.9, "width_mm": 3.9, "height_mm": 1.75, "pitch_mm": 1.27},
+                    "pads": [{"number": str(i)} for i in range(1, 9)],
+                    "terminal_count": 8,
+                    "open_checks": [],
+                    "note": "Land pattern matches IPC-7351B and datasheet p. 39",
+                }
+            ],
+        },
+        "pdf_pages": [
+            {
+                "page": 4,
+                "width": 1224,
+                "height": 1584,
+                "image_asset_url": "/v1/jobs/job_9c4e1a2b8f01/assets/pages/page_004.png",
+                "regions": [],
+            },
+            {
+                "page": 5,
+                "width": 1224,
+                "height": 1584,
+                "image_asset_url": "/v1/jobs/job_9c4e1a2b8f01/assets/pages/page_005.png",
+                "regions": [],
+            },
+        ],
+    }
+
+
+class InspectorAndApiV12Tests(unittest.TestCase):
+    def test_validate_job_asset_path_security_boundary(self) -> None:
+        # Valid relative and same-job prefixed paths
+        self.assertEqual(
+            validate_job_asset_path("job_abc", "pages/page_001.png"),
+            "pages/page_001.png",
+        )
+        self.assertEqual(
+            validate_job_asset_path("job_abc", "/v1/jobs/job_abc/assets/pages/page_001.png"),
+            "pages/page_001.png",
+        )
+        self.assertEqual(
+            validate_job_asset_path("job_abc", "verification/evidence/item_1.table.png"),
+            "verification/evidence/item_1.table.png",
+        )
+
+        # Reject traversal, absolute/external URLs, cross-job paths, disallowed dirs & extensions
+        bad_paths = [
+            "",
+            "../secret.png",
+            "pages/../../etc/passwd.png",
+            "pages\\page_001.png",
+            "pages/page_001.png\x00.txt",
+            "https://evil.example/pages/page_001.png",
+            "http://127.0.0.1/pages/page_001.png",
+            "//evil.example/pages/page_001.png",
+            "file:///etc/passwd.png",
+            "/v1/jobs/other_job/assets/pages/page_001.png",
+            "/etc/passwd.png",
+            "C:/Windows/win.png",
+            "logs/worker.png",
+            "pages/page_001.json",
+            "pages/page_001.png?foo=bar",
+            "page_001.png",
+        ]
+        for bad in bad_paths:
+            with self.subTest(bad=bad):
+                with self.assertRaises(CopprApiError) as ctx:
+                    validate_job_asset_path("job_abc", bad)
+                self.assertEqual(ctx.exception.reason, "invalid_asset_path")
+
+    def test_playground_url_and_cached_formatting(self) -> None:
+        self.assertEqual(
+            playground_run_url("job_9c4e1a2b8f01"),
+            "https://copprlab.com/console/playground/runs/job_9c4e1a2b8f01",
+        )
+        self.assertEqual(
+            playground_run_url("job_123", console_url="https://staging.copprlab.com/console///"),
+            "https://staging.copprlab.com/console/playground/runs/job_123",
+        )
+        with self.assertRaises(ValueError):
+            playground_run_url("   ")
+
+        cached_job = {
+            "id": "job_cached_1",
+            "status": "succeeded",
+            "step": "done",
+            "cached": True,
+            "cache_source": "coppr_cloud",
+            "cost": {"total_usd": 0.0},
+        }
+        self.assertTrue(is_cached_job(cached_job))
+        self.assertEqual(format_cache_source("coppr_cloud"), "Coppr Cloud")
+        self.assertEqual(format_cache_source("parse_cache"), "Parse Cache")
+        self.assertEqual(format_job_cost_or_cache(cached_job, verbose=True), "CACHED ($0.00 · Coppr Cloud)")
+        self.assertEqual(format_job_cost_or_cache(cached_job, verbose=False), "CACHED ($0.00)")
+        self.assertEqual(format_cost_summary(None, cached=True, cache_source="parse_cache"), "CACHED ($0.00 · Parse Cache)")
+        pct, line = format_job_progress(cached_job)
+        self.assertEqual(pct, 100)
+        self.assertIn("CACHED ($0.00 · Coppr Cloud)", line)
+
+    def test_api_asset_bytes_reverify_and_cached_submit_integration(self) -> None:
+        calls: Dict[str, int] = {"reverify": 0, "assets": 0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.headers.get("Authorization") != "Bearer cpr_valid_key":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if self.path == "/v1/jobs/job_9c4e1a2b8f01/assets/pages/page_005.png":
+                    calls["assets"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG_1X1)))
+                    self.end_headers()
+                    self.wfile.write(PNG_1X1)
+                    return
+                if self.path == "/v1/jobs/job_9c4e1a2b8f01/live":
+                    raw = json.dumps(_sample_live_snapshot()).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("ETag", '"live-v4-demo"')
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:  # noqa: N802
+                cl = int(self.headers.get("Content-Length") or 0)
+                _ = self.rfile.read(cl)
+                if self.path == "/v1/jobs/job_9c4e1a2b8f01/reverify":
+                    calls["reverify"] += 1
+                    raw = json.dumps({
+                        "job_id": "job_9c4e1a2b8f01",
+                        "status": "running",
+                        "step": "reverify",
+                        "status_url": "/v1/jobs/job_9c4e1a2b8f01",
+                    }).encode("utf-8")
+                    self.send_response(202)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/v1/jobs":
+                    raw = json.dumps({
+                        "job_id": "job_cached_99",
+                        "status": "succeeded",
+                        "status_url": "/v1/jobs/job_cached_99",
+                        "cached": True,
+                        "cache_source": "coppr_cloud",
+                        "cached_revision_id": 9002,
+                    }).encode("utf-8")
+                    self.send_response(202)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            client = CopprApiClient(f"http://127.0.0.1:{port}", "cpr_valid_key", max_retries=0)
+            etag, live = client.get_job_live("job_9c4e1a2b8f01")
+            self.assertEqual(etag, '"live-v4-demo"')
+            self.assertIsNotNone(live)
+
+            png = client.get_job_asset_bytes(
+                "job_9c4e1a2b8f01",
+                "/v1/jobs/job_9c4e1a2b8f01/assets/pages/page_005.png",
+            )
+            self.assertEqual(png, PNG_1X1)
+            self.assertEqual(calls["assets"], 1)
+
+            rev = client.reverify_job("job_9c4e1a2b8f01")
+            self.assertEqual(rev["step"], "reverify")
+            self.assertEqual(calls["reverify"], 1)
+
+            accepted = client.submit_job_url(
+                datasheet_url="https://example.com/tps54331.pdf",
+                manufacturer="Texas Instruments",
+                mpn="TPS54331DR",
+            )
+            self.assertTrue(is_cached_job(accepted))
+            self.assertEqual(accepted["cache_source"], "coppr_cloud")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_inspector_snapshot_normalization_and_bbox_projection(self) -> None:
+        snap = normalize_inspector_snapshot(_sample_live_snapshot())
+        self.assertEqual(snap.mpn, "TPS54331DR")
+        self.assertEqual(snap.manufacturer, "Texas Instruments")
+        self.assertEqual(snap.verified_count, 84)
+        self.assertEqual(snap.needs_review_count, 2)
+        self.assertEqual(len(snap.specs), 2)
+        self.assertEqual(snap.specs[0].page, 5)
+        self.assertEqual(snap.specs[0].bbox_norm, (0.1, 0.24, 0.9, 0.31))
+        self.assertIn("Table 6-3", snap.specs[0].citation)
+
+        # Pin #2 inherits bbox_norm & table citation from matching verification pin item!
+        pin2 = [p for p in snap.pins if p.number == "2"][0]
+        self.assertEqual(pin2.bbox_norm, (0.08, 0.3, 0.92, 0.36))
+        self.assertIn("Table 5-1", pin2.citation)
+
+        # Package & Orderables
+        self.assertEqual(len(snap.packages), 1)
+        self.assertEqual(snap.packages[0].status, "verified")
+        self.assertEqual(snap.packages[0].pad_count, 8)
+        self.assertEqual(len(snap.orderables), 2)
+        self.assertEqual(snap.page_numbers(), [4, 5])
+
+        # Verification filtering & detail formatting
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "all")), 3)
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "verified")), 2)
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "needs_review")), 1)
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "failed")), 0)
+
+        detail = format_verification_detail(snap.verification_items[0])
+        self.assertIn("VERIFIED", detail)
+        self.assertIn("Table 6-3", detail)
+        self.assertIn("min <= typ <= max", detail)
+        self.assertIn("Round 1: Verified deterministically", detail)
+
+        # Coordinate projection & fit scale math
+        self.assertEqual(normalize_bbox([60, 100, 300, 200], 600, 800), (0.1, 0.125, 0.5, 0.25))
+        self.assertEqual(normalize_bbox({"x0": 0.2, "y0": 0.1, "x1": 0.8, "y1": 0.3}), (0.2, 0.1, 0.8, 0.3))
+        self.assertIsNone(normalize_bbox([0.5, 0.5, 0.5, 0.6]))
+
+        scale = compute_fit_scale(1200, 1600, 648, 848, padding=24)
+        self.assertAlmostEqual(scale, 0.5, places=4)
+
+        bx, by, bw, bh = project_bbox_to_canvas((0.1, 0.25, 0.9, 0.5), 40, 20, 500, 800)
+        self.assertEqual((bx, by, bw, bh), (90, 220, 400, 200))
+
+        # Edge clamp for tiny box near bottom-right corner
+        cx, cy, cw, ch = project_bbox_to_canvas((0.995, 0.995, 1.0, 1.0), 10, 10, 200, 200, min_px=10)
+        self.assertGreaterEqual(cw, 10)
+        self.assertGreaterEqual(ch, 10)
+        self.assertLessEqual(cx + cw, 210)
+        self.assertLessEqual(cy + ch, 210)
+
+        self.assertEqual(format_spec_value({"min": 3.0, "typ": 3.3, "max": 3.6, "unit": "V"}), "min 3 / typ 3.3 / max 3.6 V")
+
+    def test_theme_helpers_and_wx_symbol_audit(self) -> None:
+        self.assertTrue(icon_asset_path().is_file())
+        self.assertEqual(escape_wx_label("Symbol & Footprint"), "Symbol && Footprint")
+        self.assertEqual(semantic_tone_for_status("verified"), "green")
+        self.assertEqual(semantic_tone_for_status("cached"), "teal")
+        self.assertEqual(semantic_tone_for_status("needs_review"), "bronze")
+        self.assertEqual(semantic_tone_for_status("do_not_fab"), "crimson")
+        self.assertIn("copper_accent", PALETTE)
+
+        # Static AST audit: collect every wx.<ATTR> referenced across plugins/coppr_kicad/*.py
+        pkg_dir = ROOT / "plugins" / "coppr_kicad"
+        used_wx_attrs: set = set()
+        for py_file in sorted(pkg_dir.glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "wx":
+                    used_wx_attrs.add(node.attr)
+
+        # Must include core v1.2.0 split-inspector & theme symbols
+        for expected in (
+            "SplitterWindow",
+            "ScrolledWindow",
+            "AutoBufferedPaintDC",
+            "GraphicsContext",
+            "StaticBitmap",
+            "BG_STYLE_PAINT",
+            "SP_LIVE_UPDATE",
+            "IMAGE_QUALITY_HIGH",
+        ):
+            self.assertIn(expected, used_wx_attrs)
+
+        # If running inside KiCad (real wxPython available), verify EVERY SINGLE wx.<ATTR> exists!
+        try:
+            import wx as real_wx  # type: ignore[import-not-found]
+        except ImportError:
+            real_wx = None
+
+        if real_wx is not None:
+            missing = sorted(attr for attr in used_wx_attrs if not hasattr(real_wx, attr))
+            self.assertEqual(missing, [], f"Missing wxPython symbols on wx {real_wx.__version__}: {missing}")
+
+
+if __name__ == "__main__":
+    unittest.main()

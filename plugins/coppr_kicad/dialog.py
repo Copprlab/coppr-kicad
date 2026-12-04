@@ -1,4 +1,4 @@
-"""Native wxPython dialog UI for Coppr for KiCad (3 tabs + Settings dialog).
+"""Native wxPython dialog UI for Coppr for KiCad (3 tabs + Settings + Split Inspector).
 
 Pure wxPython + stdlib (zero third-party pip dependencies). All network and CLI
 work executes on daemon worker threads with thread-safe wx.CallAfter updates.
@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import pcb_bridge
-from .api import CopprApiClient, CopprApiError
+from .api import CopprApiClient, CopprApiError, format_cache_source, is_cached_job, playground_run_url
 from .config import (
     ConfigError,
     CopprConfig,
@@ -22,7 +22,22 @@ from .config import (
     validate_lib_name,
 )
 from .importer import ImportResult, import_cloud_part, import_export_zip
+from .inspector_dialog import DatasheetInspectorDialog
+from .inspector_model import format_job_cost_or_cache
 from .kicad_sym import infer_reference_prefix
+from .theme import (
+    PillBadge,
+    build_brand_header,
+    colour,
+    escape_wx_label,
+    make_accent_line,
+    make_font,
+    make_section_label,
+    semantic_tone_for_status,
+    style_list_row,
+    style_primary_button,
+    style_readonly_drawer,
+)
 from .triage import (
     TIER_TITLES,
     VERDICT_LABELS,
@@ -76,8 +91,13 @@ def format_fact_range(fact: Dict[str, Any]) -> str:
     return f"{joined} {unit}".strip() if unit and joined else joined
 
 
-def format_cost_summary(cost: Optional[Dict[str, Any]]) -> str:
-    """Format a model-free PublicJobCost dict cleanly for UI display."""
+def format_cost_summary(cost: Optional[Dict[str, Any]], *, cached: bool = False, cache_source: str = "") -> str:
+    """Format a model-free PublicJobCost dict (or cached $0.00 hit) cleanly for UI display."""
+    if cached or (isinstance(cost, dict) and bool(cost.get("cached"))):
+        src = format_cache_source(cache_source or (cost.get("cache_source") if isinstance(cost, dict) else ""))
+        if cache_source or (isinstance(cost, dict) and cost.get("cache_source")):
+            return f"CACHED ($0.00 · {src})"
+        return "CACHED ($0.00)"
     if not isinstance(cost, dict):
         return "-"
     total = cost.get("total_usd")
@@ -111,6 +131,9 @@ def format_job_progress(job: Dict[str, Any]) -> tuple[int, str]:
     pages = job.get("pages")
     eta = progress.get("estimated_seconds_remaining")
     bits = [f"Status: {status}", f"Step: {step}"]
+    if is_cached_job(job):
+        src = format_cache_source(job.get("cache_source"))
+        bits.append(f"CACHED ($0.00 · {src})")
     if pages:
         bits.append(f"Pages: {pages}")
     if status == "queued" and job.get("queue_position"):
@@ -199,93 +222,137 @@ if wx is not None:
     class SettingsDialog(wx.Dialog):
         """Configuration dialog for API URL, masked API key, library name, and Coppr CLI path."""
 
-        def __init__(self, parent: wx.Window, config: CopprConfig) -> None:
+        def __init__(self, parent: Optional[wx.Window], config: CopprConfig) -> None:
             super().__init__(
                 parent,
                 title=f"{PLUGIN_NAME} — Settings",
                 style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
-                size=(560, 380),
+                size=(660, 495),
             )
+            self.SetMinSize((580, 455))
             self._config = config
             self._closed = False
             self.Bind(wx.EVT_CLOSE, self._on_close)
 
             panel = wx.Panel(self)
+            panel.SetBackgroundColour(colour("canvas_bg"))
             root = wx.BoxSizer(wx.VERTICAL)
 
-            grid = wx.FlexGridSizer(cols=2, vgap=10, hgap=10)
+            # Editorial charcoal header strip
+            hdr, _hdr_bar, _hdr_right = build_brand_header(
+                panel,
+                title="Settings",
+                subtitle="Connect KiCad to Coppr Cloud, Parser API & PCB Review",
+                version_tag=f"v{__version__}",
+                icon_size=26,
+            )
+            root.Add(hdr, 0, wx.EXPAND)
+
+            # White form card
+            card = wx.Panel(panel)
+            card.SetBackgroundColour(colour("card_bg"))
+            card_sizer = wx.BoxSizer(wx.VERTICAL)
+
+            grid = wx.FlexGridSizer(cols=2, vgap=11, hgap=12)
             grid.AddGrowableCol(1, 1)
 
+            def _lbl(text: str) -> wx.StaticText:
+                st = wx.StaticText(card, label=escape_wx_label(text))
+                st.SetForegroundColour(colour("ink"))
+                st.SetFont(make_font(st.GetFont(), bold=True))
+                return st
+
             # API URL
-            grid.Add(wx.StaticText(panel, label="Coppr API URL:"), 0, wx.ALIGN_CENTER_VERTICAL)
-            self._url_ctrl = wx.TextCtrl(panel, value=config.api_url or DEFAULT_API_URL)
+            grid.Add(_lbl("Coppr API URL"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._url_ctrl = wx.TextCtrl(card, value=config.api_url or DEFAULT_API_URL)
+            self._url_ctrl.SetFont(make_font(self._url_ctrl.GetFont(), mono=True))
             grid.Add(self._url_ctrl, 1, wx.EXPAND)
 
             # API Key (masked + show toggle)
-            grid.Add(wx.StaticText(panel, label="API Key (cpr_...):"), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(_lbl("API Key (cpr_...)"), 0, wx.ALIGN_CENTER_VERTICAL)
             key_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._key_masked = wx.TextCtrl(panel, value=config.api_key, style=wx.TE_PASSWORD)
-            self._key_plain = wx.TextCtrl(panel, value=config.api_key)
+            self._key_masked = wx.TextCtrl(card, value=config.api_key, style=wx.TE_PASSWORD)
+            self._key_plain = wx.TextCtrl(card, value=config.api_key)
+            self._key_plain.SetFont(make_font(self._key_plain.GetFont(), mono=True))
             self._key_plain.Hide()
-            self._show_key_cb = wx.CheckBox(panel, label="Show")
+            self._show_key_cb = wx.CheckBox(card, label="Show")
+            self._show_key_cb.SetForegroundColour(colour("ink"))
             self._show_key_cb.Bind(wx.EVT_CHECKBOX, self._on_toggle_show_key)
-            key_row.Add(self._key_masked, 1, wx.EXPAND | wx.RIGHT, 6)
-            key_row.Add(self._key_plain, 1, wx.EXPAND | wx.RIGHT, 6)
+            key_row.Add(self._key_masked, 1, wx.EXPAND | wx.RIGHT, 8)
+            key_row.Add(self._key_plain, 1, wx.EXPAND | wx.RIGHT, 8)
             key_row.Add(self._show_key_cb, 0, wx.ALIGN_CENTER_VERTICAL)
             grid.Add(key_row, 1, wx.EXPAND)
 
             # Console link helper
             grid.Add((1, 1), 0)
             console_row = wx.BoxSizer(wx.HORIZONTAL)
-            get_key_btn = wx.Button(panel, label="Open Coppr Developer Console (copprlab.com/console)")
+            get_key_btn = wx.Button(card, label="Open Coppr Developer Console (copprlab.com/console)")
             get_key_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(CONSOLE_URL))
             console_row.Add(get_key_btn, 0)
             grid.Add(console_row, 0)
 
             # Project library name
-            grid.Add(wx.StaticText(panel, label="Project Library Name:"), 0, wx.ALIGN_CENTER_VERTICAL)
-            self._lib_ctrl = wx.TextCtrl(panel, value=config.default_lib_name or DEFAULT_LIB_NAME)
+            grid.Add(_lbl("Project Library Name"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._lib_ctrl = wx.TextCtrl(card, value=config.default_lib_name or DEFAULT_LIB_NAME)
+            self._lib_ctrl.SetFont(make_font(self._lib_ctrl.GetFont(), mono=True))
             grid.Add(self._lib_ctrl, 1, wx.EXPAND)
 
             # Optional Coppr CLI path
-            grid.Add(wx.StaticText(panel, label="Coppr CLI Path (optional):"), 0, wx.ALIGN_CENTER_VERTICAL)
+            grid.Add(_lbl("Coppr CLI Path (optional)"), 0, wx.ALIGN_CENTER_VERTICAL)
             cli_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._cli_ctrl = wx.TextCtrl(panel, value=config.copper_cli_path)
-            browse_cli_btn = wx.Button(panel, label="Browse...")
+            self._cli_ctrl = wx.TextCtrl(card, value=config.copper_cli_path)
+            self._cli_ctrl.SetFont(make_font(self._cli_ctrl.GetFont(), mono=True))
+            self._cli_ctrl.SetHint("Optional — only for offline CLI reviews")
+            browse_cli_btn = wx.Button(card, label="Browse...")
             browse_cli_btn.Bind(wx.EVT_BUTTON, self._on_browse_cli)
-            cli_row.Add(self._cli_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            cli_row.Add(self._cli_ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
             cli_row.Add(browse_cli_btn, 0)
             grid.Add(cli_row, 1, wx.EXPAND)
 
-            root.Add(grid, 0, wx.EXPAND | wx.ALL, 12)
+            card_sizer.Add(grid, 0, wx.EXPAND | wx.ALL, 14)
 
-            # Security notice
+            # Security notice banner with copper accent edge
+            note_box = wx.Panel(card)
+            note_box.SetBackgroundColour(colour("card_alt"))
+            n_row = wx.BoxSizer(wx.HORIZONTAL)
+            n_accent = wx.Panel(note_box, size=(3, -1))
+            n_accent.SetBackgroundColour(colour("copper_accent"))
+            n_row.Add(n_accent, 0, wx.EXPAND | wx.RIGHT, 10)
             note = wx.StaticText(
-                panel,
-                label="Credentials are saved in your user config folder (never inside KiCad project directories).",
+                note_box,
+                label="Saved in your user profile config folder — never inside KiCad project directories.",
             )
-            root.Add(note, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+            note.SetForegroundColour(colour("muted"))
+            note.SetFont(make_font(note.GetFont(), delta=-1))
+            n_row.Add(note, 1, wx.ALIGN_CENTER_VERTICAL | wx.TOP | wx.BOTTOM | wx.RIGHT, 8)
+            note_box.SetSizer(n_row)
+            card_sizer.Add(note_box, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
 
             # Test connection row
             test_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._test_btn = wx.Button(panel, label="Test Connection")
+            self._test_btn = wx.Button(card, label="Test Connection")
             self._test_btn.Bind(wx.EVT_BUTTON, self._on_test_connection)
-            self._status_lbl = wx.StaticText(panel, label="")
-            test_row.Add(self._test_btn, 0, wx.RIGHT, 10)
+            self._status_lbl = wx.StaticText(card, label="")
+            self._status_lbl.SetFont(make_font(self._status_lbl.GetFont(), bold=True))
+            self._status_lbl.SetForegroundColour(colour("muted"))
+            test_row.Add(self._test_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
             test_row.Add(self._status_lbl, 1, wx.ALIGN_CENTER_VERTICAL)
-            root.Add(test_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+            card_sizer.Add(test_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 14)
 
+            card.SetSizer(card_sizer)
+            root.Add(card, 0, wx.EXPAND | wx.ALL, 12)
             root.AddStretchSpacer(1)
 
             # OK / Cancel
             btns = wx.StdDialogButtonSizer()
-            save_btn = wx.Button(panel, wx.ID_OK, label="Save")
+            save_btn = style_primary_button(wx.Button(panel, wx.ID_OK, label="Save"))
+            save_btn.SetDefault()
             save_btn.Bind(wx.EVT_BUTTON, self._on_save)
             cancel_btn = wx.Button(panel, wx.ID_CANCEL, label="Cancel")
             btns.AddButton(save_btn)
             btns.AddButton(cancel_btn)
             btns.Realize()
-            root.Add(btns, 0, wx.EXPAND | wx.ALL, 12)
+            root.Add(btns, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
 
             panel.SetSizer(root)
             self.CentreOnParent()
@@ -329,28 +396,33 @@ if wx is not None:
             try:
                 draft = self._build_draft_config()
             except ConfigError as exc:
-                self._status_lbl.SetLabel(str(exc))
+                self._status_lbl.SetForegroundColour(colour("crimson_fg"))
+                self._status_lbl.SetLabel(escape_wx_label(str(exc)))
                 return
             self._test_btn.Disable()
+            self._status_lbl.SetForegroundColour(colour("bronze_fg"))
             self._status_lbl.SetLabel("Testing connection...")
 
             def worker() -> None:
+                ok = False
                 try:
                     res = CopprApiClient.from_config(draft, max_retries=0).test_connection()
                     msg = str(res.get("message") or "Connected.")
+                    ok = bool(res.get("ok", True))
                 except CopprApiError as exc:
                     msg = exc.friendly_message
                 except Exception as exc:  # noqa: BLE001
                     msg = f"Connection test failed: {exc}"
-                wx.CallAfter(self._finish_test, msg)
+                wx.CallAfter(self._finish_test, msg, ok)
 
             threading.Thread(target=worker, daemon=True, name="coppr-test-conn").start()
 
-        def _finish_test(self, message: str) -> None:
+        def _finish_test(self, message: str, ok: bool = True) -> None:
             if self._closed or not self:
                 return
             self._test_btn.Enable()
-            self._status_lbl.SetLabel(message)
+            self._status_lbl.SetForegroundColour(colour("green_fg") if ok else colour("crimson_fg"))
+            self._status_lbl.SetLabel(escape_wx_label(message))
             self.Layout()
 
         def _on_save(self, _event: Any) -> None:
@@ -377,9 +449,9 @@ if wx is not None:
                 parent,
                 title=f"{PLUGIN_NAME} v{__version__}",
                 style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER | wx.MAXIMIZE_BOX,
-                size=(980, 680),
+                size=(1060, 735),
             )
-            self.SetMinSize((820, 560))
+            self.SetMinSize((860, 600))
             self._board = board if board is not None else pcb_bridge.get_active_board()
             self._config_path = config_path
             self._config = load_config(config_path)
@@ -394,6 +466,7 @@ if wx is not None:
             self._jobs: List[Dict[str, Any]] = []
             self._selected_job_id: Optional[str] = None
             self._selected_job: Optional[Dict[str, Any]] = None
+            self._selected_job_live: Optional[Dict[str, Any]] = None
             self._live_etag: Optional[str] = None
             self._job_import_result: Optional[ImportResult] = None
             self._poll_timer = wx.Timer(self)
@@ -471,122 +544,173 @@ if wx is not None:
 
         def _build_ui(self) -> None:
             panel = wx.Panel(self)
+            panel.SetBackgroundColour(colour("canvas_bg"))
             root = wx.BoxSizer(wx.VERTICAL)
 
-            # Header strip
-            header = wx.BoxSizer(wx.HORIZONTAL)
-            title_lbl = wx.StaticText(panel, label=PLUGIN_NAME)
-            font = title_lbl.GetFont()
-            font.MakeBold()
-            font.SetPointSize(font.GetPointSize() + 2)
-            title_lbl.SetFont(font)
-
-            self._project_lbl = wx.StaticText(panel, label="")
-            self._conn_lbl = wx.StaticText(panel, label="")
-            settings_btn = wx.Button(panel, label="Settings...")
-            settings_btn.Bind(wx.EVT_BUTTON, self._on_open_settings)
-            console_btn = wx.Button(panel, label="Console")
+            # Editorial Charcoal Brand Header Strip with real Coppr squircle icon + copper rule
+            hdr, hdr_bar, hdr_right = build_brand_header(
+                panel,
+                title=PLUGIN_NAME,
+                version_tag=f"v{__version__}",
+                icon_size=30,
+            )
+            self._project_pill = PillBadge(
+                hdr_bar,
+                "Project: none",
+                bg_name="header_pill_bg",
+                fg_name="header_pill_fg",
+                bold=False,
+                mono=True,
+            )
+            self._conn_pill = PillBadge(
+                hdr_bar,
+                "● Not configured",
+                bg_name="dark_amber_bg",
+                fg_name="dark_amber_fg",
+                bold=True,
+                mono=True,
+            )
+            console_btn = wx.Button(hdr_bar, label="Console")
             console_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(CONSOLE_URL))
+            settings_btn = wx.Button(hdr_bar, label="Settings...")
+            settings_btn.Bind(wx.EVT_BUTTON, self._on_open_settings)
 
-            header.Add(title_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 14)
-            header.Add(self._project_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
-            header.Add(self._conn_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
-            header.Add(console_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-            header.Add(settings_btn, 0, wx.ALIGN_CENTER_VERTICAL)
-            root.Add(header, 0, wx.EXPAND | wx.ALL, 10)
-
-            root.Add(wx.StaticLine(panel), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 10)
+            hdr_right.Add(self._project_pill, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            hdr_right.AddStretchSpacer(1)
+            hdr_right.Add(self._conn_pill, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            hdr_right.Add(console_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            hdr_right.Add(settings_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+            root.Add(hdr, 0, wx.EXPAND)
 
             # Main 3-tab notebook
             self._notebook = wx.Notebook(panel)
             self._notebook.AddPage(self._build_cloud_tab(self._notebook), "Cloud Parts")
             self._notebook.AddPage(self._build_parse_tab(self._notebook), "Parse Datasheet")
             self._notebook.AddPage(self._build_triage_tab(self._notebook), "Pre-Fab Triage")
-            root.Add(self._notebook, 1, wx.EXPAND | wx.ALL, 10)
+            root.Add(self._notebook, 1, wx.EXPAND | wx.ALL, 12)
 
-            # Footer status bar + Close button
+            # Clean footer hairline + status bar + Close button
+            root.Add(make_accent_line(panel, height=1, colour_name="rule"), 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 12)
             footer = wx.BoxSizer(wx.HORIZONTAL)
             self._status_bar_lbl = wx.StaticText(panel, label="Ready.")
+            self._status_bar_lbl.SetForegroundColour(colour("muted"))
             close_btn = wx.Button(panel, wx.ID_CLOSE, label="Close")
             close_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
-            footer.Add(self._status_bar_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            footer.Add(self._status_bar_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
             footer.Add(close_btn, 0)
-            root.Add(footer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+            root.Add(footer, 0, wx.EXPAND | wx.ALL, 10)
 
             panel.SetSizer(root)
 
         def _set_status(self, text: str) -> None:
-            self._status_bar_lbl.SetLabel(text)
+            self._status_bar_lbl.SetLabel(escape_wx_label(text))
 
         def _refresh_header_status(self) -> None:
             proj = pcb_bridge.get_project_dir(self._board)
             if proj:
-                self._project_lbl.SetLabel(f"Project: {proj.name}")
+                self._project_pill.set_text(f"Project: {proj.name}")
             else:
-                self._project_lbl.SetLabel("Project: none open (will prompt on import)")
+                self._project_pill.set_text("Project: none open")
             if self._config.api_key:
-                self._conn_lbl.SetLabel(f"API Key: {mask_api_key(self._config.api_key)}")
+                self._conn_pill.set_text(
+                    f"● Connected · {mask_api_key(self._config.api_key)}",
+                    bg_name="dark_green_bg",
+                    fg_name="dark_green_fg",
+                )
             else:
-                self._conn_lbl.SetLabel("API Key: not configured")
+                self._conn_pill.set_text(
+                    "● Not configured",
+                    bg_name="dark_amber_bg",
+                    fg_name="dark_amber_fg",
+                )
 
         # -- Tab 1: Cloud Parts -----------------------------------------------
 
         def _build_cloud_tab(self, parent: wx.Window) -> wx.Panel:
             tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("canvas_bg"))
             sizer = wx.BoxSizer(wx.VERTICAL)
 
-            # Lookup MPN row
+            # Clean white lookup card
+            search_card = wx.Panel(tab)
+            search_card.SetBackgroundColour(colour("card_bg"))
+            sc_sizer = wx.BoxSizer(wx.VERTICAL)
+
             mpn_row = wx.BoxSizer(wx.HORIZONTAL)
-            mpn_row.Add(wx.StaticText(tab, label="MPN:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-            self._mpn_ctrl = wx.TextCtrl(tab, style=wx.TE_PROCESS_ENTER)
+            mpn_lbl = wx.StaticText(search_card, label="MPN:")
+            mpn_lbl.SetForegroundColour(colour("ink"))
+            mpn_lbl.SetFont(make_font(mpn_lbl.GetFont(), bold=True))
+            mpn_row.Add(mpn_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            self._mpn_ctrl = wx.TextCtrl(search_card, style=wx.TE_PROCESS_ENTER)
+            self._mpn_ctrl.SetFont(make_font(self._mpn_ctrl.GetFont(), mono=True))
             self._mpn_ctrl.SetHint("e.g. ESP32-S3-WROOM-1, ICM-42688-P, USB4105-GF-A")
             self._mpn_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_lookup_mpn)
-            self._lookup_btn = wx.Button(tab, label="Lookup MPN")
+            self._lookup_btn = style_primary_button(wx.Button(search_card, label="Lookup MPN"))
             self._lookup_btn.Bind(wx.EVT_BUTTON, self._on_lookup_mpn)
             mpn_row.Add(self._mpn_ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
             mpn_row.Add(self._lookup_btn, 0)
-            sizer.Add(mpn_row, 0, wx.EXPAND | wx.ALL, 8)
+            sc_sizer.Add(mpn_row, 0, wx.EXPAND | wx.ALL, 10)
 
-            # Category search row
             cat_row = wx.BoxSizer(wx.HORIZONTAL)
-            cat_row.Add(wx.StaticText(tab, label="Category:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-            self._cat_combo = wx.ComboBox(tab, choices=COMMON_CATEGORIES, style=wx.CB_DROPDOWN)
-            self._include_review_cb = wx.CheckBox(tab, label="Include needs_review")
+            cat_lbl = wx.StaticText(search_card, label="Category:")
+            cat_lbl.SetForegroundColour(colour("ink"))
+            cat_lbl.SetFont(make_font(cat_lbl.GetFont(), bold=True))
+            cat_row.Add(cat_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            self._cat_combo = wx.ComboBox(search_card, choices=COMMON_CATEGORIES, style=wx.CB_DROPDOWN)
+            self._include_review_cb = wx.CheckBox(search_card, label="Include needs_review")
+            self._include_review_cb.SetForegroundColour(colour("ink"))
             self._include_review_cb.SetValue(True)
-            self._search_cat_btn = wx.Button(tab, label="Search Category")
+            self._search_cat_btn = wx.Button(search_card, label="Search Category")
             self._search_cat_btn.Bind(wx.EVT_BUTTON, self._on_search_category)
-            cat_row.Add(self._cat_combo, 1, wx.EXPAND | wx.RIGHT, 8)
-            cat_row.Add(self._include_review_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            cat_row.Add(self._cat_combo, 1, wx.EXPAND | wx.RIGHT, 10)
+            cat_row.Add(self._include_review_cb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
             cat_row.Add(self._search_cat_btn, 0)
-            sizer.Add(cat_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sc_sizer.Add(cat_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            search_card.SetSizer(sc_sizer)
+            sizer.Add(search_card, 0, wx.EXPAND | wx.ALL, 10)
 
             # Results list
-            self._results_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 130))
+            self._results_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 132))
             for col_idx, (heading, width) in enumerate([
                 ("MPN", 200),
                 ("Manufacturer", 170),
-                ("Lifecycle", 95),
-                ("Description", 420),
+                ("Lifecycle", 92),
+                ("Description", 520),
             ]):
                 self._results_list.InsertColumn(col_idx, heading, width=width)
             self._results_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_search_result)
-            sizer.Add(self._results_list, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sizer.Add(self._results_list, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
-            # Selected part header + detail tabs
-            self._part_header_lbl = wx.StaticText(tab, label="Look up an MPN or search a category to inspect verified specs and pins.")
-            sizer.Add(self._part_header_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            # Editorial selected-part summary strip with copper accent bar
+            hdr_card = wx.Panel(tab)
+            hdr_card.SetBackgroundColour(colour("card_bg"))
+            hc_row = wx.BoxSizer(wx.HORIZONTAL)
+            hc_bar = wx.Panel(hdr_card, size=(3, -1))
+            hc_bar.SetBackgroundColour(colour("copper_accent"))
+            hc_row.Add(hc_bar, 0, wx.EXPAND | wx.RIGHT, 10)
+            self._part_header_lbl = wx.StaticText(
+                hdr_card,
+                label="Look up an MPN or search a category to inspect verified specs and pins.",
+            )
+            self._part_header_lbl.SetForegroundColour(colour("ink"))
+            self._part_header_lbl.SetFont(make_font(self._part_header_lbl.GetFont(), bold=True))
+            hc_row.Add(self._part_header_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.TOP | wx.BOTTOM | wx.RIGHT, 7)
+            hdr_card.SetSizer(hc_row)
+            sizer.Add(hdr_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
             detail_nb = wx.Notebook(tab)
 
             # Sub-tab: Specs
             specs_panel = wx.Panel(detail_nb)
+            specs_panel.SetBackgroundColour(colour("card_bg"))
             specs_sizer = wx.BoxSizer(wx.VERTICAL)
             self._specs_list = wx.ListCtrl(specs_panel, style=wx.LC_REPORT)
             for idx, (heading, width) in enumerate([
-                ("Fact Key", 260),
+                ("Fact Key", 270),
                 ("Value", 190),
-                ("Status", 110),
-                ("Printed / Conditions", 320),
+                ("Status", 100),
+                ("Printed / Source Citation", 415),
             ]):
                 self._specs_list.InsertColumn(idx, heading, width=width)
             specs_sizer.Add(self._specs_list, 1, wx.EXPAND)
@@ -595,13 +719,14 @@ if wx is not None:
 
             # Sub-tab: Pins
             pins_panel = wx.Panel(detail_nb)
+            pins_panel.SetBackgroundColour(colour("card_bg"))
             pins_sizer = wx.BoxSizer(wx.VERTICAL)
             self._pins_list = wx.ListCtrl(pins_panel, style=wx.LC_REPORT)
             for idx, (heading, width) in enumerate([
                 ("Pin #", 80),
                 ("Pin Name", 220),
                 ("Electrical Type", 150),
-                ("Signal Roles", 360),
+                ("Signal Roles", 440),
             ]):
                 self._pins_list.InsertColumn(idx, heading, width=width)
             pins_sizer.Add(self._pins_list, 1, wx.EXPAND)
@@ -610,12 +735,13 @@ if wx is not None:
 
             # Sub-tab: Orderables
             ord_panel = wx.Panel(detail_nb)
+            ord_panel.SetBackgroundColour(colour("card_bg"))
             ord_sizer = wx.BoxSizer(wx.VERTICAL)
             self._orderables_list = wx.ListCtrl(ord_panel, style=wx.LC_REPORT)
             for idx, (heading, width) in enumerate([
-                ("Ordering Code", 240),
-                ("Package Code", 180),
-                ("Temp Grade", 160),
+                ("Ordering Code", 250),
+                ("Package Code", 200),
+                ("Temp Grade", 180),
                 ("Lifecycle", 120),
             ]):
                 self._orderables_list.InsertColumn(idx, heading, width=width)
@@ -623,11 +749,11 @@ if wx is not None:
             ord_panel.SetSizer(ord_sizer)
             detail_nb.AddPage(ord_panel, "Orderables")
 
-            sizer.Add(detail_nb, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sizer.Add(detail_nb, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             # Action buttons
             act_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._add_sym_btn = wx.Button(tab, label="Add Symbol to Project")
+            self._add_sym_btn = style_primary_button(wx.Button(tab, label="Add Symbol to Project"))
             self._add_sym_btn.Disable()
             self._add_sym_btn.Bind(wx.EVT_BUTTON, self._on_add_cloud_symbol)
             self._place_cloud_fp_btn = wx.Button(tab, label="Place on PCB")
@@ -638,7 +764,7 @@ if wx is not None:
             self._place_cloud_fp_btn.Bind(wx.EVT_BUTTON, self._on_place_cloud_footprint)
             act_row.Add(self._add_sym_btn, 0, wx.RIGHT, 8)
             act_row.Add(self._place_cloud_fp_btn, 0)
-            sizer.Add(act_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sizer.Add(act_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             tab.SetSizer(sizer)
             return tab
@@ -655,20 +781,25 @@ if wx is not None:
                 f"Verification: {ver}  |  "
                 f"Specs: {len(part.get('facts') or [])}  |  Pins: {len(part.get('pins') or [])}"
             )
-            self._part_header_lbl.SetLabel(hdr)
+            self._part_header_lbl.SetLabel(escape_wx_label(hdr))
+            self._part_header_lbl.SetForegroundColour(
+                colour("green_fg") if str(ver).lower() == "verified" else colour("ink")
+            )
 
             self._specs_list.DeleteAllItems()
             for fact in part.get("facts") or []:
                 if not isinstance(fact, dict):
                     continue
+                status = str(fact.get("status") or "")
                 row = self._specs_list.InsertItem(self._specs_list.GetItemCount(), str(fact.get("key") or ""))
                 self._specs_list.SetItem(row, 1, format_fact_range(fact))
-                self._specs_list.SetItem(row, 2, str(fact.get("status") or ""))
+                self._specs_list.SetItem(row, 2, status)
                 printed = str(fact.get("printed") or "")
                 cond = fact.get("conditions")
                 if not printed and isinstance(cond, dict) and cond:
                     printed = ", ".join(f"{k}={v}" for k, v in list(cond.items())[:3])
                 self._specs_list.SetItem(row, 3, printed)
+                style_list_row(self._specs_list, row, tone=semantic_tone_for_status(status))
 
             self._pins_list.DeleteAllItems()
             for pin in part.get("pins") or []:
@@ -682,18 +813,21 @@ if wx is not None:
                 self._pins_list.SetItem(row, 2, str(pin.get("electrical_type") or "unspecified"))
                 roles = pin.get("signal_roles") or []
                 self._pins_list.SetItem(row, 3, ", ".join(str(r) for r in roles) if isinstance(roles, list) else str(roles))
+                style_list_row(self._pins_list, row, tone="neutral")
 
             self._orderables_list.DeleteAllItems()
             for orderable in part.get("orderables") or []:
                 if not isinstance(orderable, dict):
                     continue
+                lc = str(orderable.get("lifecycle") or "")
                 row = self._orderables_list.InsertItem(
                     self._orderables_list.GetItemCount(),
                     str(orderable.get("code") or ""),
                 )
                 self._orderables_list.SetItem(row, 1, str(orderable.get("package_code") or ""))
                 self._orderables_list.SetItem(row, 2, str(orderable.get("temperature_grade") or ""))
-                self._orderables_list.SetItem(row, 3, str(orderable.get("lifecycle") or ""))
+                self._orderables_list.SetItem(row, 3, lc)
+                style_list_row(self._orderables_list, row, tone=semantic_tone_for_status(lc))
 
             self._add_sym_btn.Enable()
             self._place_cloud_fp_btn.Disable()
@@ -710,10 +844,12 @@ if wx is not None:
                 self._lookup_btn.Enable()
                 self._search_results = [part]
                 self._results_list.DeleteAllItems()
+                lc = str(part.get("lifecycle_status") or "")
                 row = self._results_list.InsertItem(0, str(part.get("mpn") or ""))
                 self._results_list.SetItem(row, 1, str(part.get("manufacturer") or ""))
-                self._results_list.SetItem(row, 2, str(part.get("lifecycle_status") or ""))
+                self._results_list.SetItem(row, 2, lc)
                 self._results_list.SetItem(row, 3, str(part.get("description") or ""))
+                style_list_row(self._results_list, row, tone=semantic_tone_for_status(lc))
                 self._populate_part_details(part)
                 self._set_status(f"Loaded {part.get('mpn')} from Coppr Cloud.")
 
@@ -737,10 +873,12 @@ if wx is not None:
                 self._search_results = rows
                 self._results_list.DeleteAllItems()
                 for item in rows:
+                    lc = str(item.get("lifecycle_status") or "")
                     row = self._results_list.InsertItem(self._results_list.GetItemCount(), str(item.get("mpn") or ""))
                     self._results_list.SetItem(row, 1, str(item.get("manufacturer") or ""))
-                    self._results_list.SetItem(row, 2, str(item.get("lifecycle_status") or ""))
+                    self._results_list.SetItem(row, 2, lc)
                     self._results_list.SetItem(row, 3, str(item.get("description") or ""))
+                    style_list_row(self._results_list, row, tone=semantic_tone_for_status(lc))
                 self._set_status(f"Found {len(rows)} published part(s).")
 
             def on_err(exc: Exception) -> None:
@@ -772,7 +910,7 @@ if wx is not None:
             if "pins" in item and "facts" in item:
                 self._populate_part_details(item)
                 return
-            self._set_status(f"Fetching verified specs & pinout for {mpn}...")
+            self._set_status(f"Fetching verified specs and pinout for {mpn}...")
 
             def on_ok(part: Dict[str, Any]) -> None:
                 self._populate_part_details(part)
@@ -817,102 +955,163 @@ if wx is not None:
 
         def _build_parse_tab(self, parent: wx.Window) -> wx.Panel:
             tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("canvas_bg"))
             sizer = wx.BoxSizer(wx.VERTICAL)
 
-            # Submit box
-            box = wx.StaticBox(tab, label="Submit Datasheet to Coppr Parser (481 Verification Checks)")
-            box_sizer = wx.StaticBoxSizer(box, wx.VERTICAL)
+            # Clean white submit card (no cramped StaticBox!)
+            card = wx.Panel(tab)
+            card.SetBackgroundColour(colour("card_bg"))
+            c_sizer = wx.BoxSizer(wx.VERTICAL)
 
-            mode_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._mode_pdf = wx.RadioButton(tab, label="Local PDF File", style=wx.RB_GROUP)
-            self._mode_url = wx.RadioButton(tab, label="Datasheet URL")
+            hdr_row = wx.BoxSizer(wx.HORIZONTAL)
+            hdr_row.Add(
+                make_section_label(card, "Submit Datasheet to Coppr Parser (481 Verification Checks)"),
+                0,
+                wx.ALIGN_CENTER_VERTICAL | wx.RIGHT,
+                16,
+            )
+            self._mode_pdf = wx.RadioButton(card, label="Local PDF File", style=wx.RB_GROUP)
+            self._mode_url = wx.RadioButton(card, label="Datasheet URL")
+            self._mode_pdf.SetForegroundColour(colour("ink"))
+            self._mode_url.SetForegroundColour(colour("ink"))
             self._mode_pdf.SetValue(True)
             self._mode_pdf.Bind(wx.EVT_RADIOBUTTON, self._on_parse_mode_change)
             self._mode_url.Bind(wx.EVT_RADIOBUTTON, self._on_parse_mode_change)
-            mode_row.Add(self._mode_pdf, 0, wx.RIGHT, 16)
-            mode_row.Add(self._mode_url, 0)
-            box_sizer.Add(mode_row, 0, wx.ALL, 6)
+            hdr_row.AddStretchSpacer(1)
+            hdr_row.Add(self._mode_pdf, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 14)
+            hdr_row.Add(self._mode_url, 0, wx.ALIGN_CENTER_VERTICAL)
+            c_sizer.Add(hdr_row, 0, wx.EXPAND | wx.ALL, 10)
 
-            grid = wx.FlexGridSizer(cols=2, vgap=6, hgap=8)
+            grid = wx.FlexGridSizer(cols=2, vgap=8, hgap=10)
             grid.AddGrowableCol(1, 1)
 
-            grid.Add(wx.StaticText(tab, label="PDF / URL:"), 0, wx.ALIGN_CENTER_VERTICAL)
+            lbl_src = wx.StaticText(card, label="PDF / URL:")
+            lbl_src.SetForegroundColour(colour("ink"))
+            grid.Add(lbl_src, 0, wx.ALIGN_CENTER_VERTICAL)
             src_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._parse_source_ctrl = wx.TextCtrl(tab)
+            self._parse_source_ctrl = wx.TextCtrl(card)
+            self._parse_source_ctrl.SetFont(make_font(self._parse_source_ctrl.GetFont(), mono=True))
             self._parse_source_ctrl.SetHint("Select a local PDF datasheet (<= 40 MB)")
-            self._browse_pdf_btn = wx.Button(tab, label="Browse PDF...")
+            self._browse_pdf_btn = wx.Button(card, label="Browse PDF...")
             self._browse_pdf_btn.Bind(wx.EVT_BUTTON, self._on_browse_pdf)
-            src_row.Add(self._parse_source_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            src_row.Add(self._parse_source_ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
             src_row.Add(self._browse_pdf_btn, 0)
             grid.Add(src_row, 1, wx.EXPAND)
 
-            grid.Add(wx.StaticText(tab, label="MPN / Manufacturer:"), 0, wx.ALIGN_CENTER_VERTICAL)
+            lbl_meta = wx.StaticText(card, label="MPN / Manufacturer:")
+            lbl_meta.SetForegroundColour(colour("ink"))
+            grid.Add(lbl_meta, 0, wx.ALIGN_CENTER_VERTICAL)
             meta_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._parse_mpn_ctrl = wx.TextCtrl(tab)
+            self._parse_mpn_ctrl = wx.TextCtrl(card)
+            self._parse_mpn_ctrl.SetFont(make_font(self._parse_mpn_ctrl.GetFont(), mono=True))
             self._parse_mpn_ctrl.SetHint("MPN (required)")
-            self._parse_mfr_ctrl = wx.TextCtrl(tab)
+            self._parse_mfr_ctrl = wx.TextCtrl(card)
             self._parse_mfr_ctrl.SetHint("Manufacturer (required)")
-            self._parse_cat_ctrl = wx.ComboBox(tab, choices=COMMON_CATEGORIES, style=wx.CB_DROPDOWN)
+            self._parse_cat_ctrl = wx.ComboBox(card, choices=COMMON_CATEGORIES, style=wx.CB_DROPDOWN)
             self._parse_cat_ctrl.SetHint("Category (optional)")
-            meta_row.Add(self._parse_mpn_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
-            meta_row.Add(self._parse_mfr_ctrl, 1, wx.EXPAND | wx.RIGHT, 6)
+            meta_row.Add(self._parse_mpn_ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
+            meta_row.Add(self._parse_mfr_ctrl, 1, wx.EXPAND | wx.RIGHT, 8)
             meta_row.Add(self._parse_cat_ctrl, 1, wx.EXPAND)
             grid.Add(meta_row, 1, wx.EXPAND)
 
-            box_sizer.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            c_sizer.Add(grid, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             submit_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._submit_job_btn = wx.Button(tab, label="Parse with Coppr")
+            self._submit_job_btn = style_primary_button(wx.Button(card, label="Parse with Coppr"))
             self._submit_job_btn.Bind(wx.EVT_BUTTON, self._on_submit_parse_job)
-            self._refresh_jobs_btn = wx.Button(tab, label="Refresh Recent Jobs")
+            self._refresh_jobs_btn = wx.Button(card, label="Refresh Recent Jobs")
             self._refresh_jobs_btn.Bind(wx.EVT_BUTTON, self._on_refresh_jobs)
             submit_row.Add(self._submit_job_btn, 0, wx.RIGHT, 8)
             submit_row.Add(self._refresh_jobs_btn, 0)
-            box_sizer.Add(submit_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            c_sizer.Add(submit_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
-            sizer.Add(box_sizer, 0, wx.EXPAND | wx.ALL, 8)
+            card.SetSizer(c_sizer)
+            sizer.Add(card, 0, wx.EXPAND | wx.ALL, 10)
 
             # Recent jobs table
-            self._jobs_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 150))
+            self._jobs_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 140))
             for idx, (heading, width) in enumerate([
-                ("Job ID", 110),
+                ("Job ID", 118),
                 ("MPN", 160),
-                ("Manufacturer", 140),
-                ("Status", 90),
-                ("Step", 120),
+                ("Manufacturer", 150),
+                ("Status", 94),
+                ("Step", 96),
                 ("Pages", 60),
-                ("Cost (USD)", 170),
+                ("Cost / Cache", 315),
             ]):
                 self._jobs_list.InsertColumn(idx, heading, width=width)
             self._jobs_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_job)
-            sizer.Add(self._jobs_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sizer.Add(self._jobs_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
-            # Live progress bar & log
+            # Live progress strip & log drawer
             self._job_status_lbl = wx.StaticText(tab, label="Select a job or click 'Refresh Recent Jobs'.")
-            self._job_gauge = wx.Gauge(tab, range=100, size=(-1, 16))
+            self._job_status_lbl.SetForegroundColour(colour("ink"))
+            self._job_status_lbl.SetFont(make_font(self._job_status_lbl.GetFont(), bold=True))
+            self._job_gauge = wx.Gauge(tab, range=100, size=(-1, 14))
             self._job_events_txt = wx.TextCtrl(
                 tab,
                 style=wx.TE_MULTILINE | wx.TE_READONLY,
-                size=(-1, 95),
+                size=(-1, 118),
             )
-            sizer.Add(self._job_status_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
-            sizer.Add(self._job_gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
-            sizer.Add(self._job_events_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            style_readonly_drawer(self._job_events_txt, mono=True)
+            sizer.Add(self._job_status_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 5)
+            sizer.Add(self._job_gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 7)
+            sizer.Add(self._job_events_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
-            # Import & place buttons
+            # Action bar: Import/Place on left, Opt-in Split Inspector & Playground on right
             imp_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._import_export_btn = wx.Button(tab, label="Import Symbol & Footprint to Project")
+            self._import_export_btn = style_primary_button(
+                wx.Button(tab, label="Import Symbol && Footprint to Project")
+            )
             self._import_export_btn.Disable()
             self._import_export_btn.Bind(wx.EVT_BUTTON, self._on_import_job_export)
-            self._place_job_fp_btn = wx.Button(tab, label="Place Imported Footprint on PCB")
+
+            self._place_job_fp_btn = wx.Button(tab, label="Place Imported Footprint")
             self._place_job_fp_btn.Disable()
             self._place_job_fp_btn.Bind(wx.EVT_BUTTON, self._on_place_job_footprint)
+
+            self._inspect_job_btn = style_primary_button(
+                wx.Button(tab, label="Inspect Datasheet && Verification...")
+            )
+            self._inspect_job_btn.Disable()
+            self._inspect_job_btn.SetToolTip(
+                "Open the optional split-pane Datasheet Page Viewer & 481-Check Verification Inspector."
+            )
+            self._inspect_job_btn.Bind(wx.EVT_BUTTON, self._on_open_datasheet_inspector)
+
+            self._open_playground_btn = wx.Button(tab, label="Open in Playground")
+            self._open_playground_btn.Disable()
+            self._open_playground_btn.SetToolTip("Open this parse run in the Coppr Developer Console Playground.")
+            self._open_playground_btn.Bind(wx.EVT_BUTTON, self._on_open_job_in_playground)
+
             imp_row.Add(self._import_export_btn, 0, wx.RIGHT, 8)
-            imp_row.Add(self._place_job_fp_btn, 0)
-            sizer.Add(imp_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            imp_row.Add(self._place_job_fp_btn, 0, wx.RIGHT, 8)
+            imp_row.AddStretchSpacer(1)
+            imp_row.Add(self._inspect_job_btn, 0, wx.RIGHT, 8)
+            imp_row.Add(self._open_playground_btn, 0)
+            sizer.Add(imp_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             tab.SetSizer(sizer)
             return tab
+
+        def _populate_jobs_table(self, jobs: List[Dict[str, Any]]) -> None:
+            self._jobs = list(jobs)
+            self._jobs_list.DeleteAllItems()
+            for job in self._jobs:
+                cached = is_cached_job(job)
+                status = str(job.get("status") or "")
+                row = self._jobs_list.InsertItem(
+                    self._jobs_list.GetItemCount(),
+                    str(job.get("id") or "")[:12],
+                )
+                self._jobs_list.SetItem(row, 1, str(job.get("mpn") or ""))
+                self._jobs_list.SetItem(row, 2, str(job.get("manufacturer") or ""))
+                self._jobs_list.SetItem(row, 3, status)
+                self._jobs_list.SetItem(row, 4, str(job.get("step") or "-"))
+                self._jobs_list.SetItem(row, 5, str(job.get("pages") or "-"))
+                self._jobs_list.SetItem(row, 6, format_job_cost_or_cache(job, job.get("cost"), verbose=True))
+                tone = "teal" if cached else semantic_tone_for_status(status)
+                style_list_row(self._jobs_list, row, tone=tone, bold=cached)
 
         def _on_parse_mode_change(self, _event: Any) -> None:
             is_pdf = self._mode_pdf.GetValue()
@@ -962,12 +1161,19 @@ if wx is not None:
                 self._submit_job_btn.Enable()
                 jid = str(accepted.get("job_id") or "")
                 self._selected_job_id = jid
+                self._selected_job_live = None
                 self._live_etag = None
-                self._set_status(f"Queued parse job {jid[:12]}...")
+                if is_cached_job(accepted):
+                    src_lbl = format_cache_source(accepted.get("cache_source"))
+                    self._set_status(f"Cache hit ($0.00 via {src_lbl}) — job {jid[:12]} ready immediately.")
+                else:
+                    self._set_status(f"Queued parse job {jid[:12]}...")
+                self._inspect_job_btn.Enable(bool(jid))
+                self._open_playground_btn.Enable(bool(jid))
                 self._on_refresh_jobs(None)
                 if jid:
                     self._poll_selected_job()
-                    if not self._poll_timer.IsRunning():
+                    if not is_cached_job(accepted) and not self._poll_timer.IsRunning():
                         self._poll_timer.Start(5000)
 
             def on_err(exc: Exception) -> None:
@@ -984,19 +1190,7 @@ if wx is not None:
 
             def on_ok(resp: Dict[str, Any]) -> None:
                 self._refresh_jobs_btn.Enable()
-                self._jobs = list(resp.get("jobs") or [])
-                self._jobs_list.DeleteAllItems()
-                for job in self._jobs:
-                    row = self._jobs_list.InsertItem(
-                        self._jobs_list.GetItemCount(),
-                        str(job.get("id") or "")[:12],
-                    )
-                    self._jobs_list.SetItem(row, 1, str(job.get("mpn") or ""))
-                    self._jobs_list.SetItem(row, 2, str(job.get("manufacturer") or ""))
-                    self._jobs_list.SetItem(row, 3, str(job.get("status") or ""))
-                    self._jobs_list.SetItem(row, 4, str(job.get("step") or "-"))
-                    self._jobs_list.SetItem(row, 5, str(job.get("pages") or "-"))
-                    self._jobs_list.SetItem(row, 6, format_cost_summary(job.get("cost")))
+                self._populate_jobs_table(list(resp.get("jobs") or []))
                 self._set_status(f"Loaded {len(self._jobs)} recent parse job(s).")
 
             def on_err(exc: Exception) -> None:
@@ -1013,9 +1207,13 @@ if wx is not None:
                 return
             job = self._jobs[idx]
             self._selected_job_id = str(job.get("id") or "")
+            self._selected_job = job
+            self._selected_job_live = None
             self._live_etag = None
             self._job_import_result = None
             self._place_job_fp_btn.Disable()
+            self._inspect_job_btn.Enable(bool(self._selected_job_id))
+            self._open_playground_btn.Enable(bool(self._selected_job_id))
             self._poll_selected_job()
 
         def _on_poll_timer(self, _event: Any) -> None:
@@ -1036,7 +1234,7 @@ if wx is not None:
                 client = self._api_client()
                 job = client.get_job(jid, include_cost=True)
                 cost_data = job.get("cost")
-                if cost_data is None:
+                if cost_data is None and not is_cached_job(job):
                     try:
                         cost_resp = client.get_job_cost(jid)
                         cost_data = cost_resp.get("cost")
@@ -1055,21 +1253,39 @@ if wx is not None:
                 if str(job.get("id") or "") != self._selected_job_id:
                     return
                 self._selected_job = job
+                if isinstance(bundle.get("live"), dict):
+                    self._selected_job_live = bundle["live"]
                 self._live_etag = bundle.get("etag")
                 pct, status_line = format_job_progress(job)
-                cost_line = format_cost_summary(bundle.get("cost"))
-                self._job_status_lbl.SetLabel(f"{status_line}  |  Cost: {cost_line}")
+                cost_line = format_job_cost_or_cache(job, bundle.get("cost"), verbose=True)
+                if is_cached_job(job):
+                    self._job_status_lbl.SetForegroundColour(colour("teal_fg"))
+                    self._job_status_lbl.SetLabel(escape_wx_label(status_line))
+                else:
+                    st = str(job.get("status") or "")
+                    tone = semantic_tone_for_status(st)
+                    self._job_status_lbl.SetForegroundColour(
+                        colour("green_fg") if tone == "green" else (
+                            colour("crimson_fg") if tone == "crimson" else (
+                                colour("bronze_fg") if tone == "bronze" else colour("ink")
+                            )
+                        )
+                    )
+                    self._job_status_lbl.SetLabel(escape_wx_label(f"{status_line}  |  Cost: {cost_line}"))
                 self._job_gauge.SetValue(pct)
 
                 lines: List[str] = []
+                if is_cached_job(job):
+                    src_lbl = format_cache_source(job.get("cache_source"))
+                    lines.append(f"Cache hit: resolved instantaneously ($0.00) from {src_lbl}.")
                 steps_done = [s.get("step") for s in (job.get("completed_steps") or []) if isinstance(s, dict)]
                 if steps_done:
                     lines.append("Completed layers: " + " -> ".join(str(s) for s in steps_done))
-                live = bundle.get("live")
+                live = self._selected_job_live
                 if isinstance(live, dict):
                     ver = live.get("verification") if isinstance(live.get("verification"), dict) else {}
-                    summary = ver.get("summary") if isinstance(ver.get("summary"), dict) else {}
-                    if summary:
+                    summary = ver.get("counts") or ver.get("summary") or {}
+                    if isinstance(summary, dict) and summary:
                         lines.append(
                             f"Verification: verified={summary.get('verified', 0)}, "
                             f"needs_review={summary.get('needs_review', 0)}, "
@@ -1087,6 +1303,8 @@ if wx is not None:
 
                 status = str(job.get("status") or "")
                 self._import_export_btn.Enable(status == "succeeded")
+                self._inspect_job_btn.Enable(bool(self._selected_job_id))
+                self._open_playground_btn.Enable(bool(self._selected_job_id))
                 if status in ("queued", "running"):
                     if not self._poll_timer.IsRunning():
                         self._poll_timer.Start(5000)
@@ -1098,6 +1316,30 @@ if wx is not None:
                 self._set_status(msg)
 
             self._run_async("poll-job", task, on_ok, on_err)
+
+        def _on_open_datasheet_inspector(self, _event: Any) -> None:
+            jid = self._selected_job_id
+            if not jid:
+                return
+            with DatasheetInspectorDialog(
+                self,
+                api_client_factory=self._api_client,
+                job_id=jid,
+                job_meta=self._selected_job,
+                initial_live=self._selected_job_live,
+                on_import_requested=(
+                    (lambda: self._on_import_job_export(None))
+                    if (self._selected_job or {}).get("status") == "succeeded"
+                    else None
+                ),
+            ) as inspector:
+                inspector.ShowModal()
+
+        def _on_open_job_in_playground(self, _event: Any) -> None:
+            jid = self._selected_job_id
+            if not jid:
+                return
+            webbrowser.open(playground_run_url(jid))
 
         def _on_import_job_export(self, _event: Any) -> None:
             jid = self._selected_job_id
@@ -1168,79 +1410,107 @@ if wx is not None:
 
         def _build_triage_tab(self, parent: wx.Window) -> wx.Panel:
             tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("canvas_bg"))
             sizer = wx.BoxSizer(wx.VERTICAL)
 
+            # White review mode & progress card
+            top_card = wx.Panel(tab)
+            top_card.SetBackgroundColour(colour("card_bg"))
+            tc_sizer = wx.BoxSizer(wx.VERTICAL)
+
             top_row = wx.BoxSizer(wx.HORIZONTAL)
-            top_row.Add(wx.StaticText(tab, label="Review Mode:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
-            self._review_mode_choice = wx.Choice(tab, choices=REVIEW_MODE_CHOICES)
+            mode_lbl = wx.StaticText(top_card, label="Review Mode:")
+            mode_lbl.SetForegroundColour(colour("ink"))
+            mode_lbl.SetFont(make_font(mode_lbl.GetFont(), bold=True))
+            top_row.Add(mode_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            self._review_mode_choice = wx.Choice(top_card, choices=REVIEW_MODE_CHOICES)
             self._review_mode_choice.SetSelection(0)
             self._review_mode_choice.Bind(wx.EVT_CHOICE, lambda _e: self._refresh_cli_status())
-            self._run_triage_btn = wx.Button(tab, label="Run Pre-Fab Triage")
+            self._run_triage_btn = style_primary_button(wx.Button(top_card, label="Run Pre-Fab Triage"))
             self._run_triage_btn.Bind(wx.EVT_BUTTON, self._on_run_triage)
-            self._open_triage_btn = wx.Button(tab, label="Open Triage JSON...")
+            self._open_triage_btn = wx.Button(top_card, label="Open Triage JSON...")
             self._open_triage_btn.Bind(wx.EVT_BUTTON, self._on_open_triage_json)
-            top_row.Add(self._review_mode_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            top_row.Add(self._review_mode_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
             top_row.Add(self._run_triage_btn, 0, wx.RIGHT, 8)
             top_row.Add(self._open_triage_btn, 0)
-            sizer.Add(top_row, 0, wx.EXPAND | wx.ALL, 8)
+            tc_sizer.Add(top_row, 0, wx.EXPAND | wx.ALL, 10)
 
             # Mode/CLI status & live Cloud Review progress bar
-            self._cli_status_lbl = wx.StaticText(tab, label="")
-            self._review_gauge = wx.Gauge(tab, range=100, size=(-1, 14))
-            sizer.Add(self._cli_status_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
-            sizer.Add(self._review_gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            self._cli_status_lbl = wx.StaticText(top_card, label="")
+            self._cli_status_lbl.SetForegroundColour(colour("ink"))
+            self._cli_status_lbl.SetFont(make_font(self._cli_status_lbl.GetFont(), mono=True, delta=-1))
+            self._review_gauge = wx.Gauge(top_card, range=100, size=(-1, 13))
+            tc_sizer.Add(self._cli_status_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            tc_sizer.Add(self._review_gauge, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            top_card.SetSizer(tc_sizer)
+            sizer.Add(top_card, 0, wx.EXPAND | wx.ALL, 10)
 
             # Tier filters
             filt_row = wx.BoxSizer(wx.HORIZONTAL)
             self._tier_cbs: Dict[int, wx.CheckBox] = {}
-            for tier_num, label in (
-                (1, "Tier 1: Board-killers"),
-                (2, "Tier 2: High-risk"),
-                (3, "Tier 3: Advisories"),
-                (4, "Tier 4: Info / Not verified"),
+            for tier_num, label, tone_key in (
+                (1, "Tier 1: Board-killers", "crimson_fg"),
+                (2, "Tier 2: High-risk", "bronze_fg"),
+                (3, "Tier 3: Advisories", "ink"),
+                (4, "Tier 4: Info / Not verified", "muted"),
             ):
                 cb = wx.CheckBox(tab, label=label)
                 cb.SetValue(True)
+                cb.SetForegroundColour(colour(tone_key))
+                cb.SetFont(make_font(cb.GetFont(), bold=(tier_num in (1, 2))))
                 cb.Bind(wx.EVT_CHECKBOX, lambda _e: self._render_triage_table())
                 self._tier_cbs[tier_num] = cb
-                filt_row.Add(cb, 0, wx.RIGHT, 12)
-            sizer.Add(filt_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+                filt_row.Add(cb, 0, wx.RIGHT, 14)
+            sizer.Add(filt_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
+            # Semantic Verdict Summary Banner
+            self._verdict_card = wx.Panel(tab)
+            self._verdict_card.SetBackgroundColour(colour("card_bg"))
+            vc_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._verdict_accent = wx.Panel(self._verdict_card, size=(4, -1))
+            self._verdict_accent.SetBackgroundColour(colour("copper_accent"))
+            vc_row.Add(self._verdict_accent, 0, wx.EXPAND | wx.RIGHT, 10)
             self._triage_summary_lbl = wx.StaticText(
-                tab,
+                self._verdict_card,
                 label="Run Cloud PCB Review (no local CLI required) or Local CLI Pre-Fab Triage on your active KiCad project.",
             )
-            sizer.Add(self._triage_summary_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
+            self._triage_summary_lbl.SetForegroundColour(colour("ink"))
+            self._triage_summary_lbl.SetFont(make_font(self._triage_summary_lbl.GetFont(), bold=True))
+            vc_row.Add(self._triage_summary_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.TOP | wx.BOTTOM | wx.RIGHT, 7)
+            self._verdict_card.SetSizer(vc_row)
+            sizer.Add(self._verdict_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
             # Findings list
             self._triage_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
             for idx, (heading, width) in enumerate([
-                ("Tier", 65),
-                ("Code", 170),
-                ("RefDes", 110),
-                ("Count", 55),
-                ("Finding", 320),
-                ("Source", 210),
+                ("Tier", 68),
+                ("Code", 225),
+                ("RefDes", 104),
+                ("Count", 54),
+                ("Finding", 335),
+                ("Source", 230),
             ]):
                 self._triage_list.InsertColumn(idx, heading, width=width)
             self._triage_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_triage_finding)
             self._triage_list.Bind(wx.EVT_LIST_ITEM_ACTIVATED, self._on_focus_selected_refdes)
-            sizer.Add(self._triage_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sizer.Add(self._triage_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
-            # Detail box
+            # Detail box (monospace, generous height so coordinates, measured/limit, fix & refs all show cleanly)
             self._triage_detail_txt = wx.TextCtrl(
                 tab,
                 style=wx.TE_MULTILINE | wx.TE_READONLY,
-                size=(-1, 115),
+                size=(-1, 155),
             )
-            sizer.Add(self._triage_detail_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            style_readonly_drawer(self._triage_detail_txt, mono=True)
+            sizer.Add(self._triage_detail_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             # Focus & Hosted Coppr Page button row
             focus_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._focus_ref_btn = wx.Button(tab, label="Focus Component in PCB")
+            self._focus_ref_btn = style_primary_button(wx.Button(tab, label="Focus Component in PCB"))
             self._focus_ref_btn.Disable()
             self._focus_ref_btn.Bind(wx.EVT_BUTTON, self._on_focus_selected_refdes)
-            self._open_hosted_btn = wx.Button(tab, label="Open Hosted Coppr Page")
+            self._open_hosted_btn = style_primary_button(wx.Button(tab, label="Open Hosted Coppr Page"))
             self._open_hosted_btn.Disable()
             self._open_hosted_btn.SetToolTip("Opens the interactive hosted Coppr Page report in your browser when available.")
             self._open_hosted_btn.Bind(wx.EVT_BUTTON, self._on_open_hosted_page)
@@ -1248,8 +1518,9 @@ if wx is not None:
             install_btn.Bind(wx.EVT_BUTTON, lambda _e: webbrowser.open(WEBSITE_URL))
             focus_row.Add(self._focus_ref_btn, 0, wx.RIGHT, 8)
             focus_row.Add(self._open_hosted_btn, 0, wx.RIGHT, 8)
+            focus_row.AddStretchSpacer(1)
             focus_row.Add(install_btn, 0)
-            sizer.Add(focus_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            sizer.Add(focus_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             tab.SetSizer(sizer)
             return tab
@@ -1276,25 +1547,44 @@ if wx is not None:
             if mode in ("cloud_full", "cloud_deterministic"):
                 label = "Full AI + Deterministic" if mode == "cloud_full" else "Fast Deterministic"
                 if self._config.api_key:
+                    self._cli_status_lbl.SetForegroundColour(colour("green_fg"))
                     self._cli_status_lbl.SetLabel(
-                        f"Coppr Cloud PCB Review ({label}) ready — no local CLI required."
+                        escape_wx_label(f"Coppr Cloud PCB Review ({label}) ready — no local CLI required.")
                     )
                 else:
+                    self._cli_status_lbl.SetForegroundColour(colour("bronze_fg"))
                     self._cli_status_lbl.SetLabel(
                         "Coppr Cloud PCB Review requires an API key — configure one in Settings..."
                     )
                 return
             cli = discover_copper_cli(self._config.copper_cli_path)
             if cli is not None:
-                self._cli_status_lbl.SetLabel(f"Local Coppr CLI: {cli}")
+                self._cli_status_lbl.SetForegroundColour(colour("green_fg"))
+                self._cli_status_lbl.SetLabel(escape_wx_label(f"Local Coppr CLI: {cli}"))
             else:
+                self._cli_status_lbl.SetForegroundColour(colour("bronze_fg"))
                 self._cli_status_lbl.SetLabel(
                     "Local Coppr CLI not found on PATH (switch to Coppr Cloud mode or install at copprlab.com)"
                 )
 
         def _display_triage_report(self, report: TriageReport) -> None:
             self._triage_report = report
-            self._triage_summary_lbl.SetLabel(f"{report.project}  —  {report.summary}")
+            self._triage_summary_lbl.SetLabel(escape_wx_label(f"{report.project}  —  {report.summary}"))
+            v = str(report.verdict or "").strip().lower()
+            if v == "ship":
+                bg, fg, acc = "green_bg", "green_fg", "green_fg"
+            elif v == "do_not_fab":
+                bg, fg, acc = "crimson_bg", "crimson_fg", "crimson_fg"
+            elif v == "fix_before_fab" or report.tier_counts.get(1, 0) > 0:
+                bg, fg, acc = "bronze_bg", "bronze_fg", "bronze_fg"
+            else:
+                bg, fg, acc = "card_bg", "ink", "copper_accent"
+            self._verdict_card.SetBackgroundColour(colour(bg))
+            self._triage_summary_lbl.SetBackgroundColour(colour(bg))
+            self._triage_summary_lbl.SetForegroundColour(colour(fg))
+            self._verdict_accent.SetBackgroundColour(colour(acc))
+            self._verdict_card.Refresh()
+
             self._open_hosted_btn.Enable(bool(report.hosted_report_url))
             self._render_triage_table()
 
@@ -1318,6 +1608,14 @@ if wx is not None:
                 self._triage_list.SetItem(row, 3, str(finding.count))
                 self._triage_list.SetItem(row, 4, finding.title)
                 self._triage_list.SetItem(row, 5, finding.source)
+                tone = (
+                    "crimson" if finding.tier == 1 else (
+                        "bronze" if finding.tier == 2 else (
+                            "muted" if finding.tier >= 4 else "neutral"
+                        )
+                    )
+                )
+                style_list_row(self._triage_list, row, tone=tone, bold=(finding.tier == 1))
 
         def _selected_finding(self) -> Optional[TriageFinding]:
             idx = self._triage_list.GetFirstSelected()
@@ -1331,6 +1629,7 @@ if wx is not None:
                 self._focus_ref_btn.Disable()
                 return
             self._triage_detail_txt.SetValue(format_finding_details(finding))
+            self._triage_detail_txt.ShowPosition(0)
             self._focus_ref_btn.Enable(bool(finding.refdes and self._board is not None))
 
             # Clicking a finding with a refdes highlights it immediately when a board is open
@@ -1415,7 +1714,10 @@ if wx is not None:
             self._run_triage_btn.Disable()
             self._open_hosted_btn.Disable()
             self._review_gauge.SetValue(5)
-            self._cli_status_lbl.SetLabel(f"Packaging {proj_dir.name} and uploading to Coppr Cloud...")
+            self._cli_status_lbl.SetForegroundColour(colour("bronze_fg"))
+            self._cli_status_lbl.SetLabel(
+                escape_wx_label(f"Packaging {proj_dir.name} and uploading to Coppr Cloud...")
+            )
             self._set_status(f"Uploading {proj_dir.name} for Coppr Cloud Review ({api_mode})...")
 
             def task() -> Dict[str, Any]:
@@ -1439,7 +1741,7 @@ if wx is not None:
                 self._active_review_id = rid
                 self._review_gauge.SetValue(10)
                 self._cli_status_lbl.SetLabel(
-                    f"Review {rid[:16]} queued ({zip_summary['file_count']} files uploaded)..."
+                    escape_wx_label(f"Review {rid[:16]} queued ({zip_summary['file_count']} files uploaded)...")
                 )
                 self._set_status(f"Cloud PCB Review queued ({rid}). Polling progress...")
                 if rid:
@@ -1453,7 +1755,8 @@ if wx is not None:
                 self._run_triage_btn.Enable()
                 self._review_gauge.SetValue(0)
                 msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
-                self._cli_status_lbl.SetLabel(msg)
+                self._cli_status_lbl.SetForegroundColour(colour("crimson_fg"))
+                self._cli_status_lbl.SetLabel(escape_wx_label(msg))
                 self._set_status(msg)
                 wx.MessageBox(msg, "Cloud PCB Review Failed", wx.OK | wx.ICON_ERROR, parent=self)
 
@@ -1484,9 +1787,14 @@ if wx is not None:
                 st = bundle["status"]
                 pct, line = format_review_progress(st)
                 self._review_gauge.SetValue(pct)
-                self._cli_status_lbl.SetLabel(line)
-
                 state = str(st.get("status") or "")
+                self._cli_status_lbl.SetForegroundColour(
+                    colour("green_fg") if state == "succeeded" else (
+                        colour("crimson_fg") if state == "failed" else colour("bronze_fg")
+                    )
+                )
+                self._cli_status_lbl.SetLabel(escape_wx_label(line))
+
                 if state == "succeeded" and isinstance(bundle.get("result"), dict):
                     if self._review_poll_timer.IsRunning():
                         self._review_poll_timer.Stop()
@@ -1507,7 +1815,8 @@ if wx is not None:
                     self._review_poll_timer.Stop()
                 self._run_triage_btn.Enable()
                 msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
-                self._cli_status_lbl.SetLabel(msg)
+                self._cli_status_lbl.SetForegroundColour(colour("crimson_fg"))
+                self._cli_status_lbl.SetLabel(escape_wx_label(msg))
                 self._set_status(msg)
 
             self._run_async("poll-review", task, on_ok, on_err)

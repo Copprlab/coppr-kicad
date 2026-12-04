@@ -2,7 +2,7 @@
   "$schema": "https://go.kicad.org/pcm/schemas/v1",
   "name": "Coppr for KiCad",
   "description": "Pull verified parts from Coppr Cloud, parse datasheets with 481 checks, and run Cloud or local Pre-Fab PCB Reviews",
-  "description_full": "Coppr for KiCad connects KiCad 8, 9, and 10 directly to Coppr Cloud, the Coppr Parser API, and the Coppr PCB Review API.\n\nFeatures:\n- Cloud Parts: Look up verified electronic components by MPN or search by category, inspect source-cited specs, pins, and orderables, and add clean schematic symbols directly to your KiCad project library.\n- Parse Datasheet: Upload a local PDF or submit a manufacturer datasheet URL to the 5-stage Coppr Parser pipeline (481 deterministic verification checks), monitor live progress and model-free parse cost, and import verified symbols and footprints directly into your project.\n- Pre-Fab Triage & Cloud PCB Review: Run full or fast deterministic PCB design reviews directly on Coppr Cloud (zero local CLI required!) or offline with the local Coppr CLI, inspect Tier 1-4 source-cited findings with measured vs. limit evidence, click any component designator to select and focus it in the PCB Editor, and open the interactive hosted Coppr Page report in one click.\n\nZero third-party Python dependencies required — uses only Python standard library and KiCad's built-in wxPython and pcbnew.",
+  "description_full": "Coppr for KiCad connects KiCad 8, 9, and 10 directly to Coppr Cloud, the Coppr Parser API, and the Coppr PCB Review API.\n\nFeatures:\n- Cloud Parts: Look up verified electronic components by MPN or search by category, inspect source-cited specs, pins, and orderables, and add clean schematic symbols directly to your KiCad project library.\n- Parse Datasheet & Split-Pane Inspector: Upload a local PDF or submit a manufacturer datasheet URL to the 5-stage Coppr Parser pipeline (481 deterministic verification checks), monitor live progress, $0.00 cached hits, and model-free parse cost, inspect datasheet pages side-by-side with copper bounding-box citations and 481-check verification drawers, jump to the web Playground, and import verified symbols and footprints directly into your project.\n- Pre-Fab Triage & Cloud PCB Review: Run full or fast deterministic PCB design reviews directly on Coppr Cloud (zero local CLI required!) or offline with the local Coppr CLI, inspect Tier 1-4 source-cited findings with measured vs. limit evidence, click any component designator to select and focus it in the PCB Editor, and open the interactive hosted Coppr Page report in one click.\n\nZero third-party Python dependencies required — uses only Python standard library and KiCad's built-in wxPython and pcbnew.",
   "identifier": "com.copprlab.kicad",
   "type": "plugin",
   "author": {
@@ -35,7 +35,7 @@
   ],
   "versions": [
     {
-      "version": "1.1.0",
+      "version": "1.2.0",
       "status": "stable",
       "kicad_version": "8.0"
     }

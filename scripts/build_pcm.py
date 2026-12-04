@@ -89,6 +89,7 @@ def build_pcm(out_dir: Path | None = None) -> dict:
             data = src.read_bytes()
             install_size += len(data)
             info = zipfile.ZipInfo(arc_name, date_time=(2026, 1, 1, 0, 0, 0))
+            info.create_system = 3
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
             zf.writestr(info, data)

@@ -1,0 +1,1213 @@
+"""Optional Playground-style split-pane Datasheet & Verification Inspector dialog.
+
+Pure wxPython + stdlib (zero third-party pip dependencies). Opened on demand
+from Tab 2 ("Inspect Datasheet & Verification...") so the main plugin window
+stays clean and compact.
+"""
+from __future__ import annotations
+
+import io
+import threading
+import webbrowser
+from collections import OrderedDict
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from .api import CopprApiClient, CopprApiError, format_cache_source, playground_run_url
+from .inspector_model import (
+    BBoxNorm,
+    InspectorPackage,
+    InspectorPin,
+    InspectorSnapshot,
+    InspectorSpec,
+    InspectorVerificationItem,
+    compute_fit_scale,
+    filter_verification_items,
+    format_verification_detail,
+    normalize_inspector_snapshot,
+    project_bbox_to_canvas,
+)
+from .theme import (
+    PALETTE,
+    PillBadge,
+    build_brand_header,
+    colour,
+    escape_wx_label,
+    make_accent_line,
+    make_font,
+    semantic_tone_for_status,
+    style_list_row,
+    style_primary_button,
+    style_readonly_drawer,
+)
+from .version import CONSOLE_URL, PLUGIN_NAME
+
+try:
+    import wx  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - exercised outside KiCad
+    wx = None  # type: ignore[assignment]
+
+
+if wx is not None:
+
+    class DatasheetPageCanvas(wx.ScrolledWindow):
+        """Dark-slate datasheet page canvas with fit/zoom and copper bbox highlight."""
+
+        def __init__(self, parent: wx.Window) -> None:
+            super().__init__(parent, style=wx.HSCROLL | wx.VSCROLL | wx.NO_BORDER)
+            self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+            self.SetBackgroundColour(colour("viewer_bg"))
+            self.SetScrollRate(18, 18)
+
+            self._image: Optional[wx.Image] = None
+            self._scaled_bmp: Optional[wx.Bitmap] = None
+            self._scaled_size: Tuple[int, int] = (0, 0)
+            self._last_scale: float = 0.0
+            self._zoom_mode: str = "fit"  # "fit" or "manual"
+            self._zoom_factor: float = 1.0
+            self._highlight_bbox: Optional[BBoxNorm] = None
+            self._highlight_label: str = ""
+            self._placeholder_title: str = "Loading datasheet page..."
+            self._placeholder_body: str = ""
+            self._last_img_origin: Tuple[int, int] = (0, 0)
+
+            self.Bind(wx.EVT_PAINT, self._on_paint)
+            self.Bind(wx.EVT_SIZE, self._on_size)
+
+        def set_loading(self, page_num: int) -> None:
+            self._image = None
+            self._scaled_bmp = None
+            self._placeholder_title = f"Loading datasheet page {page_num}..."
+            self._placeholder_body = "Fetching rendered page image from Coppr Parser API."
+            self.SetVirtualSize(self.GetClientSize())
+            self.Refresh()
+
+        def set_placeholder(self, title: str, body: str = "") -> None:
+            self._image = None
+            self._scaled_bmp = None
+            self._placeholder_title = title
+            self._placeholder_body = body
+            self.SetVirtualSize(self.GetClientSize())
+            self.Refresh()
+
+        def set_page_image(
+            self,
+            img: Optional[wx.Image],
+            *,
+            highlight_bbox: Optional[BBoxNorm] = None,
+            highlight_label: str = "",
+        ) -> None:
+            self._image = img if (img is not None and img.IsOk()) else None
+            self._scaled_bmp = None
+            self._last_scale = 0.0
+            self._highlight_bbox = highlight_bbox
+            self._highlight_label = highlight_label
+            self._rebuild_scaled_bitmap()
+            self.Refresh()
+
+        def set_highlight(self, bbox_norm: Optional[BBoxNorm], label: str = "") -> None:
+            self._highlight_bbox = bbox_norm
+            self._highlight_label = label
+            self._scroll_highlight_into_view()
+            self.Refresh()
+
+        def set_zoom_fit(self) -> float:
+            self._zoom_mode = "fit"
+            self._zoom_factor = 1.0
+            self._rebuild_scaled_bitmap()
+            self.Refresh()
+            return self.current_scale()
+
+        def adjust_zoom(self, multiplier: float) -> float:
+            base = self.current_scale()
+            self._zoom_mode = "manual"
+            self._zoom_factor = max(0.25, min(3.5, base * multiplier))
+            self._rebuild_scaled_bitmap()
+            self.Refresh()
+            return self.current_scale()
+
+        def current_scale(self) -> float:
+            if self._image is None or not self._image.IsOk():
+                return 1.0
+            if self._zoom_mode == "fit":
+                cw, ch = self.GetClientSize()
+                return compute_fit_scale(self._image.GetWidth(), self._image.GetHeight(), cw, ch, padding=20)
+            return self._zoom_factor
+
+        def _on_size(self, event: Any) -> None:
+            if self._zoom_mode == "fit" and self._image is not None:
+                self._rebuild_scaled_bitmap()
+                self.Refresh()
+            event.Skip()
+
+        def _rebuild_scaled_bitmap(self) -> None:
+            if self._image is None or not self._image.IsOk():
+                self._scaled_bmp = None
+                self._scaled_size = (0, 0)
+                return
+            scale = self.current_scale()
+            tw = max(40, int(round(self._image.GetWidth() * scale)))
+            th = max(40, int(round(self._image.GetHeight() * scale)))
+            if self._scaled_bmp is None or self._scaled_size != (tw, th):
+                scaled = self._image.Scale(tw, th, wx.IMAGE_QUALITY_HIGH)
+                self._scaled_bmp = wx.Bitmap(scaled)
+                self._scaled_size = (tw, th)
+                self._last_scale = scale
+
+            cw, ch = self.GetClientSize()
+            pad = 20
+            vw = max(cw, tw + pad * 2)
+            vh = max(ch, th + pad * 2)
+            self.SetVirtualSize((vw, vh))
+            self._scroll_highlight_into_view()
+
+        def _scroll_highlight_into_view(self) -> None:
+            if self._highlight_bbox is None or self._scaled_size == (0, 0):
+                return
+            cw, ch = self.GetClientSize()
+            vw, vh = self.GetVirtualSize()
+            tw, th = self._scaled_size
+            ox = max(20, (vw - tw) // 2)
+            oy = max(20, (vh - th) // 2)
+            bx, by, bw, bh = project_bbox_to_canvas(self._highlight_bbox, ox, oy, tw, th)
+            if vh > ch:
+                target_y = max(0, by + bh // 2 - ch // 2)
+                self.Scroll(max(0, (bx + bw // 2 - cw // 2) // 18) if vw > cw else 0, target_y // 18)
+
+        def _on_paint(self, _event: Any) -> None:
+            dc = wx.AutoBufferedPaintDC(self)
+            self.DoPrepareDC(dc)
+
+            cw, ch = self.GetClientSize()
+            vw, vh = self.GetVirtualSize()
+            bg_w = max(cw, vw)
+            bg_h = max(ch, vh)
+            dc.SetBrush(wx.Brush(colour("viewer_bg")))
+            dc.SetPen(wx.TRANSPARENT_PEN)
+            dc.DrawRectangle(0, 0, bg_w, bg_h)
+
+            if self._scaled_bmp is None or not self._scaled_bmp.IsOk():
+                self._paint_placeholder_card(dc, cw, ch)
+                return
+
+            tw, th = self._scaled_size
+            ox = max(20, (max(cw, vw) - tw) // 2)
+            oy = max(20, (max(ch, vh) - th) // 2)
+            self._last_img_origin = (ox, oy)
+
+            # Subtle dark drop shadow + crisp border framing white datasheet page
+            dc.SetBrush(wx.Brush(wx.Colour(11, 13, 16)))
+            dc.SetPen(wx.TRANSPARENT_PEN)
+            dc.DrawRectangle(ox + 4, oy + 5, tw, th)
+
+            dc.SetPen(wx.Pen(wx.Colour(70, 76, 86), 1))
+            dc.SetBrush(wx.Brush(colour("card_bg")))
+            dc.DrawRectangle(ox - 1, oy - 1, tw + 2, th + 2)
+            dc.DrawBitmap(self._scaled_bmp, ox, oy, False)
+
+            if self._highlight_bbox is not None:
+                self._paint_copper_highlight(dc, ox, oy, tw, th)
+
+        def _paint_copper_highlight(
+            self,
+            dc: wx.DC,
+            ox: int,
+            oy: int,
+            tw: int,
+            th: int,
+        ) -> None:
+            assert self._highlight_bbox is not None
+            bx, by, bw, bh = project_bbox_to_canvas(self._highlight_bbox, ox, oy, tw, th, min_px=12)
+            cr, cg, cb = PALETTE["copper_accent"]
+
+            gc = wx.GraphicsContext.Create(dc)
+            if gc is not None:
+                gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(cr, cg, cb, 48))))
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(cr, cg, cb, 235), 2)))
+                gc.DrawRoundedRectangle(float(bx), float(by), float(bw), float(bh), 3.0)
+
+                # Corner accent bars for high visibility even over dense datasheet tables
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(164, 86, 32, 255), 3)))
+                tick = min(10, bw // 3, bh // 3)
+                if tick >= 4:
+                    path = gc.CreatePath()
+                    # Top-left & bottom-right L-ticks
+                    path.MoveToPoint(bx, by + tick)
+                    path.AddLineToPoint(bx, by)
+                    path.AddLineToPoint(bx + tick, by)
+                    path.MoveToPoint(bx + bw - tick, by + bh)
+                    path.AddLineToPoint(bx + bw, by + bh)
+                    path.AddLineToPoint(bx + bw, by + bh - tick)
+                    gc.StrokePath(path)
+
+                if self._highlight_label:
+                    lbl_txt = self._highlight_label[:48]
+                    font = make_font(self.GetFont(), delta=-1, bold=True)
+                    gc.SetFont(font, wx.Colour(255, 252, 247))
+                    text_w, text_h = gc.GetTextExtent(lbl_txt)
+                    pill_w = int(text_w) + 14
+                    pill_h = int(text_h) + 6
+                    pill_x = max(ox, min(ox + tw - pill_w, bx))
+                    pill_y = by - pill_h - 4 if (by - pill_h - 4) >= oy else (by + bh + 4)
+                    gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(154, 78, 28, 240))))
+                    gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(236, 174, 122, 230), 1)))
+                    gc.DrawRoundedRectangle(float(pill_x), float(pill_y), float(pill_w), float(pill_h), 3.0)
+                    gc.DrawText(lbl_txt, float(pill_x + 7), float(pill_y + 3))
+            else:
+                dc.SetBrush(wx.TRANSPARENT_BRUSH)
+                dc.SetPen(wx.Pen(colour("copper_accent"), 2))
+                dc.DrawRectangle(bx, by, bw, bh)
+
+        def _paint_placeholder_card(self, dc: wx.DC, cw: int, ch: int) -> None:
+            card_w = min(max(280, cw - 56), 440)
+            card_h = 190
+            cx = max(24, (cw - card_w) // 2)
+            cy = max(28, (ch - card_h) // 2)
+
+            dc.SetBrush(wx.Brush(wx.Colour(37, 41, 48)))
+            dc.SetPen(wx.Pen(wx.Colour(74, 80, 92), 1))
+            dc.DrawRoundedRectangle(cx, cy, card_w, card_h, 6)
+
+            # Copper top rule on card
+            dc.SetBrush(wx.Brush(colour("copper_accent")))
+            dc.SetPen(wx.TRANSPARENT_PEN)
+            dc.DrawRectangle(cx + 1, cy + 1, card_w - 2, 3)
+
+            dc.SetFont(make_font(self.GetFont(), delta=1, bold=True))
+            dc.SetTextForeground(colour("viewer_fg"))
+            dc.DrawText(self._placeholder_title[:56], cx + 20, cy + 24)
+
+            dc.SetFont(make_font(self.GetFont(), delta=-1))
+            dc.SetTextForeground(colour("viewer_muted"))
+            y_off = cy + 60
+            for raw_line in (self._placeholder_body or "").splitlines():
+                # Wrap gracefully inside card width
+                words = raw_line.split()
+                buf = ""
+                for word in words:
+                    cand = f"{buf} {word}".strip()
+                    if len(cand) > 54 and buf:
+                        dc.DrawText(buf, cx + 20, y_off)
+                        y_off += 20
+                        buf = word
+                    else:
+                        buf = cand
+                if buf:
+                    dc.DrawText(buf, cx + 20, y_off)
+                    y_off += 22
+                if y_off > cy + card_h - 24:
+                    break
+
+
+    class DatasheetInspectorDialog(wx.Dialog):
+        """Playground-style split-pane inspector: Datasheet Page Viewer + Verification Workbench."""
+
+        _IMAGE_CACHE_MAX = 24
+
+        def __init__(
+            self,
+            parent: Optional[wx.Window],
+            *,
+            api_client_factory: Callable[[], CopprApiClient],
+            job_id: str,
+            job_meta: Optional[Dict[str, Any]] = None,
+            initial_live: Optional[Dict[str, Any]] = None,
+            on_import_requested: Optional[Callable[[], None]] = None,
+            console_url: str = CONSOLE_URL,
+        ) -> None:
+            mpn_hint = str((job_meta or {}).get("mpn") or job_id[:12])
+            super().__init__(
+                parent,
+                title=f"{PLUGIN_NAME} — Datasheet & Verification Inspector ({mpn_hint})",
+                style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER | wx.MAXIMIZE_BOX,
+                size=(1280, 820),
+            )
+            self.SetMinSize((960, 620))
+            self._api_factory = api_client_factory
+            self._job_id = str(job_id or "").strip()
+            self._job_meta = dict(job_meta or {})
+            self._on_import_requested = on_import_requested
+            self._console_url = console_url
+            self._closed = False
+
+            self._snapshot: InspectorSnapshot = normalize_inspector_snapshot(
+                initial_live, job_meta=self._job_meta
+            )
+            self._page_numbers: List[int] = [1]
+            self._current_page: int = 1
+            self._pending_highlight: Optional[Tuple[int, Optional[BBoxNorm], str]] = None
+            self._page_cache: "OrderedDict[int, wx.Image]" = OrderedDict()
+            self._loading_pages: set = set()
+
+            self._visible_specs: List[InspectorSpec] = []
+            self._visible_pins: List[InspectorPin] = []
+            self._visible_ver_items: List[InspectorVerificationItem] = []
+            self._ver_filter_mode: str = "all"
+
+            self.Bind(wx.EVT_CLOSE, self._on_close)
+            self._build_ui()
+            self.CentreOnParent()
+
+            if initial_live:
+                self._apply_snapshot(self._snapshot)
+            else:
+                self._load_snapshot_async()
+
+        def _on_close(self, event: Any) -> None:
+            self._closed = True
+            event.Skip()
+
+        def _safe_ui(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+            def _run() -> None:
+                if self._closed or not self:
+                    return
+                fn(*args, **kwargs)
+
+            wx.CallAfter(_run)
+
+        def _run_async(
+            self,
+            name: str,
+            task: Callable[[], Any],
+            on_success: Callable[[Any], None],
+            on_error: Callable[[Exception], None],
+        ) -> None:
+            def _worker() -> None:
+                try:
+                    value = task()
+                except Exception as exc:  # noqa: BLE001
+                    self._safe_ui(on_error, exc)
+                    return
+                self._safe_ui(on_success, value)
+
+            threading.Thread(target=_worker, daemon=True, name=f"coppr-insp-{name}").start()
+
+        # -- UI Construction --------------------------------------------------
+
+        def _build_ui(self) -> None:
+            root_panel = wx.Panel(self)
+            root_panel.SetBackgroundColour(colour("canvas_bg"))
+            root = wx.BoxSizer(wx.VERTICAL)
+
+            # 1. Signature Charcoal Top Inspector Header
+            hdr_panel, hdr_bar, hdr_right = build_brand_header(
+                root_panel,
+                title=self._snapshot.mpn,
+                subtitle=self._header_subtitle(self._snapshot),
+                version_tag=self._snapshot.category_label or "Datasheet Inspector",
+                icon_size=28,
+            )
+            self._hdr_panel = hdr_panel
+
+            # Status / cache / verification count / cost pills
+            self._status_pill = PillBadge(
+                hdr_bar,
+                "LOADING",
+                bg_name="dark_amber_bg",
+                fg_name="dark_amber_fg",
+            )
+            self._counts_pill = PillBadge(
+                hdr_bar,
+                "0 verified · 0 review",
+                bg_name="header_pill_bg",
+                fg_name="header_pill_fg",
+                mono=True,
+            )
+            self._cost_pill = PillBadge(
+                hdr_bar,
+                self._snapshot.cost_short or "-",
+                bg_name="header_pill_bg",
+                fg_name="copper_gold",
+                mono=True,
+            )
+            self._reverify_btn = wx.Button(hdr_bar, label="Re-verify Unverified")
+            self._reverify_btn.Bind(wx.EVT_BUTTON, self._on_reverify)
+            self._playground_btn = wx.Button(hdr_bar, label="Open in Playground")
+            self._playground_btn.Bind(wx.EVT_BUTTON, self._on_open_playground)
+            self._refresh_btn = wx.Button(hdr_bar, label="Refresh")
+            self._refresh_btn.Bind(wx.EVT_BUTTON, lambda _e: self._load_snapshot_async())
+
+            hdr_right.Add(self._status_pill, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            hdr_right.Add(self._counts_pill, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            hdr_right.Add(self._cost_pill, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            hdr_right.AddStretchSpacer(1)
+            hdr_right.Add(self._reverify_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            hdr_right.Add(self._playground_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            hdr_right.Add(self._refresh_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+
+            root.Add(hdr_panel, 0, wx.EXPAND)
+
+            # 2. Split-Pane Main Area (~46% Datasheet Viewer | ~54% Verification Workbench)
+            self._splitter = wx.SplitterWindow(
+                root_panel,
+                style=wx.SP_LIVE_UPDATE | wx.SP_3DSASH,
+            )
+            self._splitter.SetMinimumPaneSize(340)
+
+            left_pane = self._build_viewer_pane(self._splitter)
+            right_pane = self._build_workbench_pane(self._splitter)
+            self._splitter.SplitVertically(left_pane, right_pane, sashPosition=585)
+            self._splitter.SetSashGravity(0.46)
+            root.Add(self._splitter, 1, wx.EXPAND | wx.ALL, 10)
+
+            # 3. Clean Footer Strip
+            footer = wx.BoxSizer(wx.HORIZONTAL)
+            self._footer_status = wx.StaticText(root_panel, label="Ready.")
+            self._footer_status.SetForegroundColour(colour("muted"))
+            close_btn = wx.Button(root_panel, wx.ID_CLOSE, label="Close")
+            close_btn.Bind(wx.EVT_BUTTON, lambda _e: self.Close())
+            footer.Add(self._footer_status, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 12)
+            footer.Add(close_btn, 0)
+            root.Add(footer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            root_panel.SetSizer(root)
+
+        def _header_subtitle(self, snap: InspectorSnapshot) -> str:
+            bits = [b for b in (snap.manufacturer, f"Job {snap.job_id[:12]}" if snap.job_id else "", f"{snap.pages_count} pages" if snap.pages_count else "") if b]
+            return "  ·  ".join(bits)
+
+        def _build_viewer_pane(self, parent: wx.Window) -> wx.Panel:
+            pane = wx.Panel(parent)
+            pane.SetBackgroundColour(colour("viewer_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            # Viewer toolbar
+            tb = wx.Panel(pane)
+            tb.SetBackgroundColour(colour("viewer_bar_bg"))
+            tb_sizer = wx.BoxSizer(wx.HORIZONTAL)
+
+            self._prev_pg_btn = wx.Button(tb, label="< Prev", size=(66, -1))
+            self._prev_pg_btn.Bind(wx.EVT_BUTTON, lambda _e: self._step_page(-1))
+            self._page_lbl = wx.StaticText(tb, label="Page 1 / 1")
+            self._page_lbl.SetFont(make_font(self._page_lbl.GetFont(), bold=True, mono=True))
+            self._page_lbl.SetForegroundColour(colour("viewer_fg"))
+            self._next_pg_btn = wx.Button(tb, label="Next >", size=(66, -1))
+            self._next_pg_btn.Bind(wx.EVT_BUTTON, lambda _e: self._step_page(1))
+
+            self._zoom_out_btn = wx.Button(tb, label=" - ", size=(46, -1))
+            self._zoom_out_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_zoom(0.82))
+            self._zoom_fit_btn = wx.Button(tb, label="Fit", size=(52, -1))
+            self._zoom_fit_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_zoom_fit())
+            self._zoom_in_btn = wx.Button(tb, label=" + ", size=(46, -1))
+            self._zoom_in_btn.Bind(wx.EVT_BUTTON, lambda _e: self._on_zoom(1.22))
+            self._zoom_lbl = wx.StaticText(tb, label="Fit")
+            self._zoom_lbl.SetFont(make_font(self._zoom_lbl.GetFont(), delta=-1, mono=True))
+            self._zoom_lbl.SetForegroundColour(colour("viewer_muted"))
+
+            tb_sizer.Add(self._prev_pg_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            tb_sizer.Add(self._page_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            tb_sizer.Add(self._next_pg_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            tb_sizer.AddStretchSpacer(1)
+            tb_sizer.Add(self._zoom_out_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 3)
+            tb_sizer.Add(self._zoom_fit_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 3)
+            tb_sizer.Add(self._zoom_in_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            tb_sizer.Add(self._zoom_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+
+            tb.SetSizer(tb_sizer)
+            vbox.Add(tb, 0, wx.EXPAND | wx.ALL, 6)
+
+            # Active citation strip right under viewer toolbar
+            cite_bar = wx.Panel(pane)
+            cite_bar.SetBackgroundColour(wx.Colour(30, 34, 40))
+            cite_sizer = wx.BoxSizer(wx.HORIZONTAL)
+            self._viewer_cite_lbl = wx.StaticText(
+                cite_bar,
+                label="Click any Spec, Pin, or Verification row on the right to jump to its cited datasheet region.",
+            )
+            self._viewer_cite_lbl.SetFont(make_font(self._viewer_cite_lbl.GetFont(), delta=-1))
+            self._viewer_cite_lbl.SetForegroundColour(colour("copper_gold"))
+            cite_sizer.Add(self._viewer_cite_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.LEFT | wx.RIGHT | wx.TOP | wx.BOTTOM, 6)
+            cite_bar.SetSizer(cite_sizer)
+            vbox.Add(cite_bar, 0, wx.EXPAND)
+
+            # Scrollable high-DPI page canvas
+            self._canvas = DatasheetPageCanvas(pane)
+            vbox.Add(self._canvas, 1, wx.EXPAND)
+
+            pane.SetSizer(vbox)
+            return pane
+
+        def _build_workbench_pane(self, parent: wx.Window) -> wx.Panel:
+            pane = wx.Panel(parent)
+            pane.SetBackgroundColour(colour("canvas_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            self._nb = wx.Notebook(pane)
+            self._nb.AddPage(self._build_specs_tab(self._nb), "Specs")
+            self._nb.AddPage(self._build_pinout_tab(self._nb), "Pinout")
+            self._nb.AddPage(self._build_verification_tab(self._nb), "Verification (481 Checks)")
+            self._nb.AddPage(self._build_package_tab(self._nb), "Package & Footprint")
+            self._nb.AddPage(self._build_orderables_tab(self._nb), "Orderables")
+            vbox.Add(self._nb, 1, wx.EXPAND)
+
+            pane.SetSizer(vbox)
+            return pane
+
+        # -- Right Workbench Tabs ---------------------------------------------
+
+        def _build_specs_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("card_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            filt = wx.BoxSizer(wx.HORIZONTAL)
+            sec_lbl = wx.StaticText(tab, label="Section:")
+            sec_lbl.SetForegroundColour(colour("muted"))
+            self._spec_sec_choice = wx.Choice(tab, choices=["All Sections"])
+            self._spec_sec_choice.SetSelection(0)
+            self._spec_sec_choice.Bind(wx.EVT_CHOICE, lambda _e: self._render_specs_table())
+            self._spec_search = wx.TextCtrl(tab)
+            self._spec_search.SetHint("Filter parameter, symbol, or condition...")
+            self._spec_search.Bind(wx.EVT_TEXT, lambda _e: self._render_specs_table())
+            filt.Add(sec_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 6)
+            filt.Add(self._spec_sec_choice, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            filt.Add(self._spec_search, 1, wx.EXPAND)
+            vbox.Add(filt, 0, wx.EXPAND | wx.ALL, 8)
+
+            self._specs_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+            for idx, (head, width) in enumerate([
+                ("Section", 145),
+                ("Parameter", 190),
+                ("Value", 130),
+                ("Conditions", 145),
+                ("Status", 95),
+            ]):
+                self._specs_list.InsertColumn(idx, head, width=width)
+            self._specs_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_spec)
+            vbox.Add(self._specs_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Citation detail card
+            cite_card = wx.Panel(tab)
+            cite_card.SetBackgroundColour(colour("card_alt"))
+            c_row = wx.BoxSizer(wx.HORIZONTAL)
+            accent = wx.Panel(cite_card, size=(3, -1))
+            accent.SetBackgroundColour(colour("copper_accent"))
+            c_row.Add(accent, 0, wx.EXPAND | wx.RIGHT, 10)
+            self._spec_cite_lbl = wx.StaticText(
+                cite_card,
+                label="Select a specification row to inspect its datasheet citation and highlight it on the page.",
+            )
+            self._spec_cite_lbl.SetForegroundColour(colour("ink"))
+            self._spec_cite_lbl.SetFont(make_font(self._spec_cite_lbl.GetFont(), delta=-1))
+            c_row.Add(self._spec_cite_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.TOP | wx.BOTTOM | wx.RIGHT, 8)
+            cite_card.SetSizer(c_row)
+            vbox.Add(cite_card, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(vbox)
+            return tab
+
+        def _build_pinout_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("card_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            self._pins_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+            for idx, (head, width) in enumerate([
+                ("Pin #", 60),
+                ("Name", 115),
+                ("Electrical Type", 115),
+                ("Signal Role", 105),
+                ("Description", 205),
+                ("Status", 90),
+            ]):
+                self._pins_list.InsertColumn(idx, head, width=width)
+            self._pins_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_pin)
+            vbox.Add(self._pins_list, 1, wx.EXPAND | wx.ALL, 8)
+
+            self._pin_cite_lbl = wx.StaticText(
+                tab,
+                label="Click any pin row to jump to its pinout table or package diagram page.",
+            )
+            self._pin_cite_lbl.SetForegroundColour(colour("muted"))
+            vbox.Add(self._pin_cite_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(vbox)
+            return tab
+
+        def _build_verification_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("card_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            # Filter pills bar
+            fbar = wx.BoxSizer(wx.HORIZONTAL)
+            self._ver_filter_btns: Dict[str, wx.Button] = {}
+            for key, label in (
+                ("all", "All"),
+                ("verified", "Verified"),
+                ("needs_review", "Needs Review"),
+                ("failed", "Failed / Withheld"),
+            ):
+                btn = wx.Button(tab, label=label)
+                btn.Bind(wx.EVT_BUTTON, lambda _e, m=key: self._set_ver_filter(m))
+                self._ver_filter_btns[key] = btn
+                fbar.Add(btn, 0, wx.RIGHT, 6)
+            vbox.Add(fbar, 0, wx.EXPAND | wx.ALL, 8)
+
+            self._ver_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+            for idx, (head, width) in enumerate([
+                ("Status", 116),
+                ("Item / Parameter", 205),
+                ("Kind", 92),
+                ("Formula / Explanation", 295),
+            ]):
+                self._ver_list.InsertColumn(idx, head, width=width)
+            self._ver_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_ver_item)
+            vbox.Add(self._ver_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            # Rich verification detail drawer
+            drawer_lbl = wx.StaticText(
+                tab,
+                label=escape_wx_label("Verification Evidence, Deterministic Formulas & Check History"),
+            )
+            drawer_lbl.SetFont(make_font(drawer_lbl.GetFont(), delta=-1, bold=True))
+            drawer_lbl.SetForegroundColour(colour("ink"))
+            vbox.Add(drawer_lbl, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+
+            self._ver_detail_txt = wx.TextCtrl(
+                tab,
+                style=wx.TE_MULTILINE | wx.TE_READONLY,
+                size=(-1, 205),
+            )
+            style_readonly_drawer(self._ver_detail_txt, mono=True)
+            vbox.Add(self._ver_detail_txt, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(vbox)
+            return tab
+
+        def _build_package_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("card_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            # Verification / Draft Guard Banner
+            self._pkg_banner = wx.Panel(tab)
+            self._pkg_banner.SetBackgroundColour(colour("card_alt"))
+            b_sizer = wx.BoxSizer(wx.HORIZONTAL)
+            self._pkg_banner_lbl = wx.StaticText(
+                self._pkg_banner,
+                label="No package geometry extracted yet.",
+            )
+            self._pkg_banner_lbl.SetFont(make_font(self._pkg_banner_lbl.GetFont(), bold=True))
+            self._pkg_banner_lbl.SetForegroundColour(colour("ink"))
+            b_sizer.Add(self._pkg_banner_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 10)
+            self._pkg_banner.SetSizer(b_sizer)
+            vbox.Add(self._pkg_banner, 0, wx.EXPAND | wx.ALL, 8)
+
+            self._pkg_summary_lbl = wx.StaticText(tab, label="")
+            self._pkg_summary_lbl.SetForegroundColour(colour("ink"))
+            vbox.Add(self._pkg_summary_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            self._pkg_dims_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+            self._pkg_dims_list.InsertColumn(0, "Dimension / Check", width=260)
+            self._pkg_dims_list.InsertColumn(1, "Value / Detail", width=390)
+            vbox.Add(self._pkg_dims_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            act = wx.BoxSizer(wx.HORIZONTAL)
+            self._pkg_jump_btn = wx.Button(tab, label="Jump to Package Drawing Page")
+            self._pkg_jump_btn.Disable()
+            self._pkg_jump_btn.Bind(wx.EVT_BUTTON, self._on_jump_package_page)
+            self._pkg_import_btn = style_primary_button(
+                wx.Button(tab, label="Import Symbol && Footprint to Project")
+            )
+            self._pkg_import_btn.Enable(self._on_import_requested is not None)
+            self._pkg_import_btn.Bind(wx.EVT_BUTTON, self._on_import_clicked)
+            act.Add(self._pkg_jump_btn, 0, wx.RIGHT, 8)
+            act.Add(self._pkg_import_btn, 0)
+            vbox.Add(act, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+
+            tab.SetSizer(vbox)
+            return tab
+
+        def _build_orderables_tab(self, parent: wx.Window) -> wx.Panel:
+            tab = wx.Panel(parent)
+            tab.SetBackgroundColour(colour("card_bg"))
+            vbox = wx.BoxSizer(wx.VERTICAL)
+
+            self._ords_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
+            for idx, (head, width) in enumerate([
+                ("Ordering MPN", 220),
+                ("Package Code", 170),
+                ("Packaging / Temp", 170),
+                ("Status", 110),
+            ]):
+                self._ords_list.InsertColumn(idx, head, width=width)
+            vbox.Add(self._ords_list, 1, wx.EXPAND | wx.ALL, 8)
+
+            tab.SetSizer(vbox)
+            return tab
+
+        # -- Async Snapshot & Page Loading ------------------------------------
+
+        def _load_snapshot_async(self) -> None:
+            self._refresh_btn.Disable()
+            self._set_footer(f"Fetching live datasheet & verification snapshot for {self._job_id[:12]}...")
+
+            def task() -> InspectorSnapshot:
+                client = self._api_factory()
+                live_doc: Optional[Dict[str, Any]] = None
+                res_doc: Optional[Dict[str, Any]] = None
+                meta = dict(self._job_meta)
+                try:
+                    meta = client.get_job(self._job_id, include_cost=True)
+                except CopprApiError:
+                    pass
+                try:
+                    _, live_doc = client.get_job_live(self._job_id)
+                except CopprApiError:
+                    live_doc = None
+                if live_doc is None or not (live_doc.get("orderables") or live_doc.get("specs")):
+                    try:
+                        res_doc = client.get_job_result(self._job_id, include_cost=True)
+                    except CopprApiError:
+                        res_doc = None
+                return normalize_inspector_snapshot(live_doc, result_payload=res_doc, job_meta=meta)
+
+            def on_ok(snap: InspectorSnapshot) -> None:
+                self._refresh_btn.Enable()
+                self._apply_snapshot(snap)
+                self._set_footer(
+                    f"Loaded {len(snap.specs)} specs, {len(snap.pins)} pins, "
+                    f"{len(snap.verification_items)} verification items across {snap.pages_count or len(snap.pdf_pages)} page(s)."
+                )
+
+            def on_err(exc: Exception) -> None:
+                self._refresh_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_footer(msg)
+                self._canvas.set_placeholder("Could not load snapshot", msg)
+
+            self._run_async("load-live", task, on_ok, on_err)
+
+        def _apply_snapshot(self, snap: InspectorSnapshot) -> None:
+            self._snapshot = snap
+            self._page_numbers = snap.page_numbers()
+
+            # Update header badges
+            if snap.cached:
+                src = format_cache_source(snap.cache_source)
+                self._status_pill.set_text(
+                    f"CACHED · $0.00 ({src})",
+                    bg_name="dark_teal_bg",
+                    fg_name="dark_teal_fg",
+                )
+            elif snap.needs_review_count > 0 and snap.status == "succeeded":
+                self._status_pill.set_text("NEEDS REVIEW", bg_name="dark_amber_bg", fg_name="dark_amber_fg")
+            elif snap.status == "succeeded":
+                self._status_pill.set_text("VERIFIED", bg_name="dark_green_bg", fg_name="dark_green_fg")
+            elif snap.status == "failed":
+                self._status_pill.set_text("FAILED", bg_name="dark_crimson_bg", fg_name="dark_crimson_fg")
+            else:
+                self._status_pill.set_text(
+                    (snap.status or "RUNNING").upper(),
+                    bg_name="dark_amber_bg",
+                    fg_name="dark_amber_fg",
+                )
+
+            self._counts_pill.set_text(
+                f"{snap.verified_count} verified · {snap.needs_review_count} review",
+                bg_name="header_pill_bg",
+                fg_name="header_pill_fg",
+            )
+            self._cost_pill.set_text(
+                "CACHED · $0.00" if snap.cached else (snap.cost_short or "-"),
+                bg_name="dark_teal_bg" if snap.cached else "header_pill_bg",
+                fg_name="dark_teal_fg" if snap.cached else "copper_gold",
+            )
+            self._reverify_btn.Enable(snap.status == "succeeded")
+
+            # Update notebook tab labels with crisp counts
+            self._nb.SetPageText(0, f"Specs ({len(snap.specs)})")
+            self._nb.SetPageText(1, f"Pinout ({len(snap.pins)})")
+            total_v = snap.verified_count + snap.needs_review_count + snap.withheld_count + snap.rejected_count
+            self._nb.SetPageText(
+                2,
+                f"Verification ({snap.verified_count}/{total_v})" if total_v else f"Verification ({len(snap.verification_items)})",
+            )
+            self._nb.SetPageText(3, f"Package & Footprint ({len(snap.packages)})")
+            self._nb.SetPageText(4, f"Orderables ({len(snap.orderables)})")
+
+            # Populate Section choices for Specs tab
+            sections = ["All Sections"]
+            for sp in snap.specs:
+                if sp.section_label not in sections:
+                    sections.append(sp.section_label)
+            self._spec_sec_choice.SetItems(sections)
+            self._spec_sec_choice.SetSelection(0)
+
+            self._render_specs_table()
+            self._render_pins_table()
+            self._update_ver_filter_labels()
+            self._render_ver_table()
+            self._render_package_tab()
+            self._render_orderables_table()
+
+            # Load first cited page (or first available rendered page)
+            start_page = self._page_numbers[0]
+            for pg in snap.pdf_pages:
+                if pg.image_asset_url:
+                    start_page = pg.page
+                    break
+            self._show_page(start_page)
+            self._set_footer(
+                f"Loaded {len(snap.specs)} specs, {len(snap.pins)} pins, "
+                f"{snap.verified_count} verified / {snap.needs_review_count} needs review "
+                f"across {snap.pages_count or len(snap.pdf_pages)} page(s)."
+            )
+            self.Layout()
+
+        # -- Table Renderers --------------------------------------------------
+
+        def _render_specs_table(self) -> None:
+            self._specs_list.DeleteAllItems()
+            self._visible_specs = []
+            sec_sel = self._spec_sec_choice.GetStringSelection()
+            query = self._spec_search.GetValue().strip().lower()
+
+            for sp in self._snapshot.specs:
+                if sec_sel and sec_sel != "All Sections" and sp.section_label != sec_sel:
+                    continue
+                if query:
+                    hay = f"{sp.section_label} {sp.parameter} {sp.symbol} {sp.value_text} {sp.condition}".lower()
+                    if query not in hay:
+                        continue
+                self._visible_specs.append(sp)
+                row = self._specs_list.InsertItem(self._specs_list.GetItemCount(), sp.section_label)
+                self._specs_list.SetItem(row, 1, sp.parameter)
+                self._specs_list.SetItem(row, 2, sp.value_text)
+                self._specs_list.SetItem(row, 3, sp.condition or "-")
+                self._specs_list.SetItem(row, 4, sp.status.replace("_", " "))
+                style_list_row(self._specs_list, row, tone=semantic_tone_for_status(sp.status))
+
+        def _render_pins_table(self) -> None:
+            self._pins_list.DeleteAllItems()
+            self._visible_pins = list(self._snapshot.pins)
+            for pin in self._visible_pins:
+                row = self._pins_list.InsertItem(self._pins_list.GetItemCount(), pin.number)
+                self._pins_list.SetItem(row, 1, pin.name)
+                self._pins_list.SetItem(row, 2, pin.electrical_type)
+                self._pins_list.SetItem(row, 3, pin.signal_role or pin.package or "-")
+                self._pins_list.SetItem(row, 4, pin.description or "-")
+                self._pins_list.SetItem(row, 5, pin.status.replace("_", " "))
+                style_list_row(self._pins_list, row, tone=semantic_tone_for_status(pin.status))
+
+        def _update_ver_filter_labels(self) -> None:
+            items = self._snapshot.verification_items
+            c_all = len(items)
+            c_ver = sum(1 for x in items if x.verdict == "verified")
+            c_rev = sum(1 for x in items if x.verdict == "needs_review")
+            c_fail = sum(1 for x in items if x.verdict in ("withheld", "rejected"))
+            labels = {
+                "all": f"All ({c_all})",
+                "verified": f"Verified ({c_ver})",
+                "needs_review": f"Needs Review ({c_rev})",
+                "failed": f"Failed ({c_fail})",
+            }
+            for key, btn in self._ver_filter_btns.items():
+                btn.SetLabel(labels[key])
+                btn.SetFont(make_font(btn.GetFont(), bold=(key == self._ver_filter_mode)))
+
+        def _set_ver_filter(self, mode: str) -> None:
+            self._ver_filter_mode = mode
+            self._update_ver_filter_labels()
+            self._render_ver_table()
+
+        def _render_ver_table(self) -> None:
+            self._ver_list.DeleteAllItems()
+            self._visible_ver_items = filter_verification_items(
+                self._snapshot.verification_items, self._ver_filter_mode
+            )
+            for item in self._visible_ver_items:
+                summary = item.detail or item.verified_by_label or item.value_summary or "-"
+                if item.checks and not item.detail:
+                    first_formula = next((c.formula for c in item.checks if c.formula), "")
+                    if first_formula:
+                        summary = first_formula
+                row = self._ver_list.InsertItem(
+                    self._ver_list.GetItemCount(),
+                    item.verdict.upper().replace("_", " "),
+                )
+                self._ver_list.SetItem(row, 1, item.label)
+                self._ver_list.SetItem(row, 2, item.kind.replace("_", " "))
+                self._ver_list.SetItem(row, 3, summary)
+                style_list_row(
+                    self._ver_list,
+                    row,
+                    tone=semantic_tone_for_status(item.verdict),
+                    bold=(item.verdict in ("withheld", "rejected")),
+                )
+            if self._visible_ver_items:
+                self._ver_detail_txt.SetValue(format_verification_detail(self._visible_ver_items[0]))
+            else:
+                self._ver_detail_txt.SetValue("No verification items match the active filter.")
+
+        def _render_package_tab(self) -> None:
+            self._pkg_dims_list.DeleteAllItems()
+            if not self._snapshot.packages:
+                self._pkg_banner.SetBackgroundColour(colour("card_alt"))
+                self._pkg_banner_lbl.SetForegroundColour(colour("muted"))
+                self._pkg_banner_lbl.SetLabel("No verified land-pattern geometry extracted for this job.")
+                self._pkg_summary_lbl.SetLabel("Schematic symbol can still be imported; footprint is never fabricated.")
+                self._pkg_jump_btn.Disable()
+                self._pkg_banner.Refresh()
+                return
+
+            pkg: InspectorPackage = self._snapshot.packages[0]
+            if pkg.status == "verified" and not pkg.open_checks:
+                self._pkg_banner.SetBackgroundColour(colour("green_bg"))
+                self._pkg_banner_lbl.SetForegroundColour(colour("green_fg"))
+                self._pkg_banner_lbl.SetLabel(
+                    escape_wx_label(f"VERIFIED LAND PATTERN — {pkg.name} (ready for KiCad footprint import)")
+                )
+            else:
+                self._pkg_banner.SetBackgroundColour(colour("bronze_bg"))
+                self._pkg_banner_lbl.SetForegroundColour(colour("bronze_fg"))
+                self._pkg_banner_lbl.SetLabel(
+                    escape_wx_label(
+                        f"NEEDS REVIEW (DRAFT GUARD) — {pkg.name}: footprint imports stamped as DRAFT"
+                    )
+                )
+            self._pkg_banner.Refresh()
+
+            summary_bits = [f"Package: {pkg.name}"]
+            if pkg.drawing_id:
+                summary_bits.append(f"Drawing: {pkg.drawing_id}")
+            if pkg.terminal_count:
+                summary_bits.append(f"Terminals: {pkg.terminal_count}")
+            if pkg.pad_count:
+                summary_bits.append(f"Pads: {pkg.pad_count}")
+            if pkg.body_summary != "-":
+                summary_bits.append(f"Body: {pkg.body_summary}")
+            if pkg.page:
+                summary_bits.append(f"Datasheet p. {pkg.page}")
+            self._pkg_summary_lbl.SetLabel(escape_wx_label("  |  ".join(summary_bits)))
+            self._pkg_jump_btn.Enable(bool(pkg.page))
+
+            for k, v in pkg.dimensions:
+                row = self._pkg_dims_list.InsertItem(self._pkg_dims_list.GetItemCount(), k)
+                self._pkg_dims_list.SetItem(row, 1, v)
+                style_list_row(self._pkg_dims_list, row, tone="neutral")
+            for chk in pkg.open_checks:
+                row = self._pkg_dims_list.InsertItem(self._pkg_dims_list.GetItemCount(), "Open Check (Draft Guard)")
+                self._pkg_dims_list.SetItem(row, 1, chk)
+                style_list_row(self._pkg_dims_list, row, tone="bronze")
+            if pkg.note:
+                row = self._pkg_dims_list.InsertItem(self._pkg_dims_list.GetItemCount(), "Verification Note")
+                self._pkg_dims_list.SetItem(row, 1, pkg.note)
+                style_list_row(self._pkg_dims_list, row, tone="muted")
+
+        def _render_orderables_table(self) -> None:
+            self._ords_list.DeleteAllItems()
+            for o in self._snapshot.orderables:
+                row = self._ords_list.InsertItem(self._ords_list.GetItemCount(), o.code)
+                self._ords_list.SetItem(row, 1, o.package_code)
+                self._ords_list.SetItem(row, 2, o.packaging)
+                self._ords_list.SetItem(row, 3, o.status)
+                style_list_row(self._ords_list, row, tone=semantic_tone_for_status(o.status))
+
+        # -- Click-to-Jump & Page Rendering -----------------------------------
+
+        def _on_select_spec(self, event: Any) -> None:
+            idx = event.GetIndex()
+            if idx < 0 or idx >= len(self._visible_specs):
+                return
+            sp = self._visible_specs[idx]
+            cite = sp.citation or f"{sp.section_label} · {sp.parameter}"
+            if sp.note:
+                cite = f"{cite} — {sp.note}"
+            self._spec_cite_lbl.SetLabel(escape_wx_label(cite))
+            self._spec_cite_lbl.GetParent().Layout()
+            if sp.page:
+                lbl = f"p. {sp.page} · {sp.symbol or sp.parameter}"
+                self._jump_to_citation(sp.page, sp.bbox_norm, lbl, cite)
+
+        def _on_select_pin(self, event: Any) -> None:
+            idx = event.GetIndex()
+            if idx < 0 or idx >= len(self._visible_pins):
+                return
+            pin = self._visible_pins[idx]
+            cite = pin.citation or f"Pin {pin.number} ({pin.name}) — {pin.electrical_type}"
+            self._pin_cite_lbl.SetLabel(escape_wx_label(cite))
+            if pin.page:
+                self._jump_to_citation(pin.page, pin.bbox_norm, f"Pin {pin.number} · {pin.name}", cite)
+
+        def _on_select_ver_item(self, event: Any) -> None:
+            idx = event.GetIndex()
+            if idx < 0 or idx >= len(self._visible_ver_items):
+                return
+            item = self._visible_ver_items[idx]
+            self._ver_detail_txt.SetValue(format_verification_detail(item))
+            self._ver_detail_txt.ShowPosition(0)
+            if item.page:
+                tag = item.verdict.replace("_", " ").title()
+                cite_parts = [f"p. {item.page}"]
+                if item.table_title:
+                    cite_parts.append(item.table_title)
+                elif item.table_id:
+                    cite_parts.append(item.table_id)
+                cite_parts.append(item.label)
+                self._jump_to_citation(
+                    item.page,
+                    item.bbox_norm,
+                    f"p. {item.page} · {tag}",
+                    " · ".join(cite_parts),
+                )
+
+        def _on_jump_package_page(self, _event: Any) -> None:
+            if not self._snapshot.packages:
+                return
+            pkg = self._snapshot.packages[0]
+            if pkg.page:
+                self._jump_to_citation(
+                    pkg.page,
+                    None,
+                    f"p. {pkg.page} · {pkg.name}",
+                    f"Package drawing {pkg.name} ({pkg.drawing_id or 'outline'}) · p. {pkg.page}",
+                )
+
+        def _jump_to_citation(
+            self,
+            page_num: int,
+            bbox_norm: Optional[BBoxNorm],
+            pill_label: str,
+            cite_banner: str,
+        ) -> None:
+            self._viewer_cite_lbl.SetLabel(escape_wx_label(f"Highlighting: {cite_banner}"))
+            self._pending_highlight = (page_num, bbox_norm, pill_label)
+            if page_num == self._current_page and page_num in self._page_cache:
+                self._canvas.set_highlight(bbox_norm, pill_label)
+            else:
+                self._show_page(page_num, highlight_bbox=bbox_norm, highlight_label=pill_label)
+
+        def _step_page(self, delta: int) -> None:
+            if not self._page_numbers:
+                return
+            try:
+                cur_idx = self._page_numbers.index(self._current_page)
+            except ValueError:
+                cur_idx = 0
+            nxt_idx = max(0, min(len(self._page_numbers) - 1, cur_idx + delta))
+            self._pending_highlight = None
+            self._show_page(self._page_numbers[nxt_idx])
+
+        def _on_zoom(self, mult: float) -> None:
+            sc = self._canvas.adjust_zoom(mult)
+            self._zoom_lbl.SetLabel(f"{int(round(sc * 100))}%")
+
+        def _on_zoom_fit(self) -> None:
+            self._canvas.set_zoom_fit()
+            self._zoom_lbl.SetLabel("Fit")
+
+        def _show_page(
+            self,
+            page_num: int,
+            *,
+            highlight_bbox: Optional[BBoxNorm] = None,
+            highlight_label: str = "",
+        ) -> None:
+            self._current_page = max(1, int(page_num))
+            total = self._snapshot.pages_count or (self._page_numbers[-1] if self._page_numbers else 1)
+            self._page_lbl.SetLabel(f"Page {self._current_page} / {total}")
+
+            if self._current_page in self._page_cache:
+                img = self._page_cache[self._current_page]
+                self._page_cache.move_to_end(self._current_page)
+                self._canvas.set_page_image(img, highlight_bbox=highlight_bbox, highlight_label=highlight_label)
+                return
+
+            pg = self._snapshot.get_page(self._current_page)
+            asset_url = pg.image_asset_url if pg else ""
+            if not asset_url:
+                if self._snapshot.cached:
+                    self._canvas.set_placeholder(
+                        f"{self._snapshot.mpn} — Page {self._current_page} (Cached Hit · $0.00)",
+                        "This job resolved instantaneously from Coppr Cloud / Parse Cache with $0.00 cost.\n"
+                        "All verified specs, pins, and checks remain browsable on the right, or click\n"
+                        "'Open in Playground' to view the full datasheet archive.",
+                    )
+                else:
+                    self._canvas.set_placeholder(
+                        f"{self._snapshot.mpn} — Page {self._current_page}",
+                        "No rendered page PNG is available for this page yet.\n"
+                        "If the parse job is still ingesting pages, click Refresh in a few seconds.",
+                    )
+                return
+
+            if self._current_page in self._loading_pages:
+                return
+            self._loading_pages.add(self._current_page)
+            self._canvas.set_loading(self._current_page)
+            target_page = self._current_page
+
+            def task() -> bytes:
+                return self._api_factory().get_job_asset_bytes(self._job_id, asset_url)
+
+            def on_ok(raw: bytes) -> None:
+                self._loading_pages.discard(target_page)
+                try:
+                    img = wx.Image(io.BytesIO(raw), wx.BITMAP_TYPE_ANY)
+                except Exception as exc:  # noqa: BLE001
+                    self._canvas.set_placeholder(f"Could not decode Page {target_page}", str(exc))
+                    return
+                if not img.IsOk():
+                    self._canvas.set_placeholder(
+                        f"Unsupported image format on Page {target_page}",
+                        "Received image bytes could not be decoded by wxPython.",
+                    )
+                    return
+                self._page_cache[target_page] = img
+                self._page_cache.move_to_end(target_page)
+                while len(self._page_cache) > self._IMAGE_CACHE_MAX:
+                    self._page_cache.popitem(last=False)
+
+                if target_page == self._current_page:
+                    hb, hl = highlight_bbox, highlight_label
+                    if self._pending_highlight and self._pending_highlight[0] == target_page:
+                        hb, hl = self._pending_highlight[1], self._pending_highlight[2]
+                    self._canvas.set_page_image(img, highlight_bbox=hb, highlight_label=hl)
+
+            def on_err(exc: Exception) -> None:
+                self._loading_pages.discard(target_page)
+                if target_page == self._current_page:
+                    msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                    self._canvas.set_placeholder(f"Page {target_page} unavailable", msg)
+
+            self._run_async(f"page-{target_page}", task, on_ok, on_err)
+
+        # -- Actions: Re-verify, Playground, Quick Import ---------------------
+
+        def _on_reverify(self, _event: Any) -> None:
+            if not self._job_id:
+                return
+            self._reverify_btn.Disable()
+            self._set_footer("Starting selective re-verification of open items...")
+
+            def on_ok(resp: Dict[str, Any]) -> None:
+                self._reverify_btn.Enable()
+                step = resp.get("step") or "reverify"
+                self._status_pill.set_text("RE-VERIFYING", bg_name="dark_amber_bg", fg_name="dark_amber_fg")
+                self._set_footer(
+                    f"Re-verification queued (step={step}). Click Refresh in a moment to view updated checks."
+                )
+
+            def on_err(exc: Exception) -> None:
+                self._reverify_btn.Enable()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_footer(msg)
+                wx.MessageBox(msg, "Re-verify Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("reverify", lambda: self._api_factory().reverify_job(self._job_id), on_ok, on_err)
+
+        def _on_open_playground(self, _event: Any) -> None:
+            if not self._job_id:
+                return
+            webbrowser.open(playground_run_url(self._job_id, console_url=self._console_url))
+
+        def _on_import_clicked(self, _event: Any) -> None:
+            if self._on_import_requested is not None:
+                self._on_import_requested()
+
+        def _set_footer(self, text: str) -> None:
+            self._footer_status.SetLabel(escape_wx_label(text))
+else:  # pragma: no cover - exercised outside KiCad
+    DatasheetPageCanvas = None  # type: ignore[assignment]
+    DatasheetInspectorDialog = None  # type: ignore[assignment]

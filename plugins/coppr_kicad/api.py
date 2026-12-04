@@ -5,10 +5,12 @@ Matches the live routes and schemas of https://api.copprlab.com:
   - GET  /v1/parts?mpn=<mpn>
   - POST /v1/search
   - POST /v1/requirements/validate
-  - POST /v1/jobs (multipart PDF upload or JSON datasheet_url)
+  - POST /v1/jobs (multipart PDF upload or JSON datasheet_url; supports cached: true)
   - GET  /v1/jobs
   - GET  /v1/jobs/{job_id}
   - GET  /v1/jobs/{job_id}/live  (with ETag / 304 support)
+  - GET  /v1/jobs/{job_id}/assets/{asset_path} (validated image assets)
+  - POST /v1/jobs/{job_id}/reverify (selective re-verification of open checks)
   - GET  /v1/jobs/{job_id}/cost
   - GET  /v1/jobs/{job_id}/result
   - GET  /v1/jobs/{job_id}/export (zip archive)
@@ -29,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
 from .config import CopprConfig, validate_api_url
@@ -37,6 +39,107 @@ from .version import CONSOLE_URL, DEFAULT_API_URL, MAX_PDF_BYTES, MAX_REVIEW_ZIP
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 _SAFE_FILENAME_RE = re.compile(r'[\r\n"\\]')
+
+ALLOWED_ASSET_DIRS = frozenset({
+    "pages",
+    "rendered_pages",
+    "assets",
+    "verification",
+    "package_geometry",
+    "extraction",
+})
+ALLOWED_ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".svg"})
+MAX_ASSET_BYTES = 20 * 1024 * 1024
+
+
+def validate_job_asset_path(job_id: str, asset_path: str) -> str:
+    """Validate and normalize a workspace-relative job asset path.
+
+    Accepts either a relative path (e.g. ``pages/page_001.png``) or an exact
+    same-job API asset path (``/v1/jobs/<job_id>/assets/pages/page_001.png``).
+    Rejects absolute URLs, cross-job paths, traversal (``..``), backslashes,
+    null bytes, disallowed top directories, and disallowed extensions.
+    """
+    jid = (job_id or "").strip()
+    if not jid or "/" in jid or "\\" in jid or ".." in jid:
+        raise CopprApiError("Invalid job_id for asset request.", status_code=400, reason="invalid_asset_path")
+    if not isinstance(asset_path, str):
+        raise CopprApiError("Asset path must be a string.", status_code=400, reason="invalid_asset_path")
+    raw = asset_path.strip()
+    if not raw or "\x00" in raw or "\\" in raw:
+        raise CopprApiError("Invalid asset path.", status_code=400, reason="invalid_asset_path")
+
+    lower = raw.lower()
+    if lower.startswith(("http://", "https://", "file:", "data:", "//")):
+        raise CopprApiError("Absolute or external asset URLs are not allowed.", status_code=400, reason="invalid_asset_path")
+
+    # Strip exact same-job /v1/jobs/<job_id>/assets/ prefix if provided by /live payload
+    prefix_raw = f"/v1/jobs/{jid}/assets/"
+    prefix_quoted = f"/v1/jobs/{urllib.parse.quote(jid, safe='')}/assets/"
+    if raw.startswith(prefix_raw):
+        rel = raw[len(prefix_raw):]
+    elif raw.startswith(prefix_quoted):
+        rel = raw[len(prefix_quoted):]
+    elif raw.startswith("/"):
+        raise CopprApiError("Absolute or cross-job asset paths are not allowed.", status_code=400, reason="invalid_asset_path")
+    else:
+        rel = raw
+
+    if not rel or rel.startswith("/") or ":" in rel.split("/", 1)[0]:
+        raise CopprApiError("Invalid asset path.", status_code=400, reason="invalid_asset_path")
+    if "?" in rel or "#" in rel:
+        raise CopprApiError("Query strings and fragments are not allowed in asset paths.", status_code=400, reason="invalid_asset_path")
+
+    posix = PurePosixPath(rel)
+    parts = posix.parts
+    if len(parts) < 2 or any(p in ("", ".", "..") for p in parts):
+        raise CopprApiError("Path traversal is not allowed in asset paths.", status_code=400, reason="invalid_asset_path")
+    if parts[0] not in ALLOWED_ASSET_DIRS:
+        raise CopprApiError(
+            f"Asset directory {parts[0]!r} is not allowlisted.",
+            status_code=400,
+            reason="invalid_asset_path",
+        )
+    if posix.suffix.lower() not in ALLOWED_ASSET_EXTS:
+        raise CopprApiError(
+            f"Asset extension {posix.suffix.lower()!r} is not allowlisted.",
+            status_code=400,
+            reason="invalid_asset_path",
+        )
+    return "/".join(parts)
+
+
+def playground_run_url(job_id: str, *, console_url: str = CONSOLE_URL) -> str:
+    """Build the Coppr Developer Console Playground URL for a parse job."""
+    jid = (job_id or "").strip()
+    if not jid:
+        raise ValueError("job_id is required to build a Playground URL.")
+    base = (console_url or CONSOLE_URL).strip().rstrip("/")
+    if not base.startswith(("https://", "http://")):
+        base = CONSOLE_URL.rstrip("/")
+    return f"{base}/playground/runs/{urllib.parse.quote(jid, safe='')}"
+
+
+def is_cached_job(job: Optional[Dict[str, Any]]) -> bool:
+    """Return True if a job status, submit response, or live payload indicates a $0.00 cache hit."""
+    if not isinstance(job, dict):
+        return False
+    if bool(job.get("cached")):
+        return True
+    inner = job.get("job")
+    if isinstance(inner, dict) and bool(inner.get("cached")):
+        return True
+    return False
+
+
+def format_cache_source(cache_source: Optional[str]) -> str:
+    """Return a clean human label for cache_source ('coppr_cloud' | 'parse_cache')."""
+    src = str(cache_source or "").strip().lower()
+    if src == "coppr_cloud":
+        return "Coppr Cloud"
+    if src == "parse_cache":
+        return "Parse Cache"
+    return src.replace("_", " ").title() if src else "Cache"
 
 
 class CopprApiError(RuntimeError):
@@ -590,6 +693,45 @@ class CopprApiClient:
                 detail=str(exc),
             ) from exc
         return new_etag, payload
+
+    def get_job_asset_bytes(self, job_id: str, asset_path: str) -> bytes:
+        """GET /v1/jobs/{job_id}/assets/{asset_path} -> raw image bytes.
+
+        Validates asset_path strictly against traversal, cross-job paths,
+        external URLs, and allowlisted directories/extensions before sending.
+        """
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        rel = validate_job_asset_path(job_id, asset_path)
+        encoded_rel = "/".join(urllib.parse.quote(seg, safe="") for seg in rel.split("/"))
+        _, _, raw = self._request_raw(
+            "GET",
+            f"/v1/jobs/{jid}/assets/{encoded_rel}",
+            accept="image/png, image/jpeg, image/webp, image/svg+xml, */*",
+            timeout_s=max(self.timeout_s, 45.0),
+        )
+        if not raw:
+            raise CopprApiError(
+                f"Asset {rel} returned an empty response.",
+                status_code=502,
+                reason="empty_asset",
+            )
+        if len(raw) > MAX_ASSET_BYTES:
+            raise CopprApiError(
+                f"Asset {rel} exceeds maximum supported size ({MAX_ASSET_BYTES // (1024 * 1024)} MB).",
+                status_code=413,
+                reason="asset_too_large",
+            )
+        return raw
+
+    def reverify_job(self, job_id: str) -> Dict[str, Any]:
+        """POST /v1/jobs/{job_id}/reverify (never auto-retried)."""
+        jid = urllib.parse.quote((job_id or "").strip(), safe="")
+        return self._request_json(
+            "POST",
+            f"/v1/jobs/{jid}/reverify",
+            allow_retry=False,
+            timeout_s=max(self.timeout_s, 45.0),
+        )
 
     def get_job_cost(self, job_id: str) -> Dict[str, Any]:
         """GET /v1/jobs/{job_id}/cost (model-free parse cost summary)."""

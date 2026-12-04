@@ -110,8 +110,13 @@ class BuildPcmRepoTests(unittest.TestCase):
             self.assertEqual(pkg["type"], "plugin")
 
             versions = {v["version"]: v for v in pkg["versions"]}
+            self.assertIn("1.2.0", versions)
             self.assertIn("1.1.0", versions)
             self.assertIn("1.0.0", versions)
+            self.assertEqual(
+                versions["1.2.0"]["download_url"],
+                "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.0/coppr-kicad-1.2.0-pcm.zip",
+            )
             self.assertEqual(versions["1.1.0"]["download_sha256"], EXPECTED_V110_SHA256)
             self.assertEqual(
                 versions["1.1.0"]["download_url"],
@@ -138,15 +143,15 @@ class BuildPcmRepoTests(unittest.TestCase):
                 w, h = struct.unpack(">II", archived_icon[16:24])
                 self.assertEqual((w, h), (64, 64))
 
-    def test_v110_package_build_matches_repository_metadata_sha256(self) -> None:
+    def test_latest_package_build_matches_repository_metadata_sha256(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pkg_stats = build_pcm.build_pcm(Path(tmp) / "pkg")
             repo_out = Path(tmp) / "repo"
             build_pcm_repo.build_pcm_repo(repo_out)
             packages_doc = json.loads((repo_out / "packages.json").read_text(encoding="utf-8"))
             latest = packages_doc["packages"][0]["versions"][0]
-            self.assertEqual(pkg_stats["version"], "1.1.0")
-            self.assertEqual(pkg_stats["download_sha256"], EXPECTED_V110_SHA256)
+            self.assertEqual(pkg_stats["version"], "1.2.0")
+            self.assertEqual(latest["version"], "1.2.0")
             self.assertEqual(latest["download_sha256"], pkg_stats["download_sha256"])
             self.assertEqual(latest["download_size"], pkg_stats["download_size"])
             self.assertEqual(latest["install_size"], pkg_stats["install_size"])
