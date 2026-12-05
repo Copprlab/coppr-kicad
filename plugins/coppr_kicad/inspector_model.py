@@ -8,6 +8,7 @@ dataclasses consumed by ``DatasheetInspectorDialog``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .api import format_cache_source, is_cached_job
@@ -228,6 +229,43 @@ class SourceLocation:
 
 
 @dataclass(frozen=True)
+class InspectorOrgOverride:
+    override_id: str
+    mpn: str
+    target_kind: str
+    target_key: str
+    override_value: Any
+    cited_page: int
+    datasheet_quote: str
+    reason: str
+    resolved_by_type: str = "user"
+    resolved_by_label: str = ""
+    manufacturer: str = ""
+    base_part_revision_id: Optional[int] = None
+    stale_against_cloud_revision: bool = False
+    updated_at: str = ""
+
+    def formatted_value(self) -> str:
+        val = self.override_value
+        if isinstance(val, dict):
+            # Pretty-format standard spec min/typ/max/unit dicts when applicable
+            if any(k in val for k in ("min", "typ", "max", "rating", "value")):
+                spec_str = format_spec_value(val)
+                if spec_str != "-":
+                    return spec_str
+            return json.dumps(val, ensure_ascii=False, sort_keys=True)
+        if isinstance(val, (list, tuple)):
+            return json.dumps(val, ensure_ascii=False)
+        return str(val)
+
+    def resolved_by_display(self) -> str:
+        actor = self.resolved_by_type or "user"
+        if self.resolved_by_label:
+            return f"{actor} ({self.resolved_by_label})"
+        return actor
+
+
+@dataclass(frozen=True)
 class InspectorSpec:
     item_id: str
     section: str
@@ -242,6 +280,15 @@ class InspectorSpec:
     citation: str
     note: str = ""
     package: str = ""
+    org_override: Optional[InspectorOrgOverride] = None
+
+    @property
+    def effective_status(self) -> str:
+        return "org_override" if self.org_override is not None else self.status
+
+    @property
+    def display_status(self) -> str:
+        return "ORG OVERRIDE" if self.org_override is not None else self.status.replace("_", " ")
 
 
 @dataclass(frozen=True)
@@ -256,6 +303,15 @@ class InspectorPin:
     page: Optional[int]
     bbox_norm: Optional[BBoxNorm]
     citation: str
+    org_override: Optional[InspectorOrgOverride] = None
+
+    @property
+    def effective_status(self) -> str:
+        return "org_override" if self.org_override is not None else self.status
+
+    @property
+    def display_status(self) -> str:
+        return "ORG OVERRIDE" if self.org_override is not None else self.status.replace("_", " ")
 
 
 @dataclass(frozen=True)
@@ -283,6 +339,19 @@ class InspectorVerificationItem:
     detail: str
     checks: Tuple[InspectorCheck, ...] = ()
     history: Tuple[str, ...] = ()
+    target_kind: str = ""
+    target_key: str = ""
+    org_override: Optional[InspectorOrgOverride] = None
+
+    @property
+    def effective_status(self) -> str:
+        return "org_override" if self.org_override is not None else self.verdict
+
+    @property
+    def display_status(self) -> str:
+        if self.org_override is not None:
+            return "ORG OVERRIDE"
+        return self.verdict.upper().replace("_", " ")
 
 
 @dataclass(frozen=True)
@@ -299,6 +368,11 @@ class InspectorPackage:
     dimensions: Tuple[Tuple[str, str], ...] = ()
     open_checks: Tuple[str, ...] = ()
     note: str = ""
+    org_override: Optional[InspectorOrgOverride] = None
+
+    @property
+    def effective_status(self) -> str:
+        return "org_override" if self.org_override is not None else self.status
 
 
 @dataclass(frozen=True)
@@ -342,6 +416,9 @@ class InspectorSnapshot:
     packages: Tuple[InspectorPackage, ...] = ()
     orderables: Tuple[InspectorOrderable, ...] = ()
     pdf_pages: Tuple[InspectorPage, ...] = ()
+    org_overrides: Tuple[InspectorOrgOverride, ...] = ()
+    org_override_count: int = 0
+    cloud_revision_id: Optional[int] = None
 
     def page_numbers(self) -> List[int]:
         nums = sorted({p.page for p in self.pdf_pages if p.page > 0})
@@ -422,18 +499,121 @@ def _format_body_dims(body: Any) -> Tuple[str, List[Tuple[str, str]]]:
     return (" · ".join(parts) if parts else "-"), dims
 
 
+def canonical_override_target(item: InspectorVerificationItem) -> Tuple[str, str]:
+    """Derive canonical `(target_kind, target_key)` for an InspectorVerificationItem."""
+    if item.target_kind in ("spec", "pin", "package", "orderable") and item.target_key.strip():
+        return (item.target_kind, item.target_key.strip())
+    k = (item.kind or "").strip().lower()
+    if k == "pin":
+        raw_id = (item.item_id or "").strip()
+        if raw_id.lower().startswith("pin:"):
+            tail = raw_id.rsplit(":", 1)[-1].strip()
+            if tail:
+                return ("pin", tail)
+        return ("pin", (item.label or raw_id or "1").strip())
+    if k in ("package", "package_geometry", "two_terminal_package", "package_topology"):
+        return ("package", (item.label or item.item_id or "package").strip())
+    if k == "orderable":
+        return ("orderable", (item.label or item.item_id or "orderable").strip())
+    return ("spec", (item.item_id or item.label or "spec").strip())
+
+
+def _parse_org_overrides(
+    raw_overrides: Any,
+    *,
+    cloud_revision_id: Optional[int] = None,
+) -> List[InspectorOrgOverride]:
+    if raw_overrides is None:
+        return []
+    if isinstance(raw_overrides, dict):
+        items = raw_overrides.get("overrides") or raw_overrides.get("org_overrides") or []
+    elif isinstance(raw_overrides, (list, tuple)):
+        items = raw_overrides
+    else:
+        return []
+
+    out: List[InspectorOrgOverride] = []
+    for raw in items:
+        if isinstance(raw, InspectorOrgOverride):
+            out.append(raw)
+            continue
+        if not isinstance(raw, dict):
+            continue
+        oid = str(raw.get("id") or raw.get("override_id") or "").strip()
+        tkind = str(raw.get("target_kind") or "").strip().lower()
+        tkey = str(raw.get("target_key") or "").strip()
+        page = _int_or_none(raw.get("cited_page")) or 1
+        if not tkind or not tkey:
+            continue
+        base_rev = _int_or_none(raw.get("base_part_revision_id"))
+        stale = bool(raw.get("stale_against_cloud_revision"))
+        if not stale and base_rev is not None and cloud_revision_id is not None:
+            stale = base_rev != cloud_revision_id
+        out.append(
+            InspectorOrgOverride(
+                override_id=oid,
+                mpn=str(raw.get("mpn") or "").strip(),
+                target_kind=tkind,
+                target_key=tkey,
+                override_value=raw.get("override_value"),
+                cited_page=page,
+                datasheet_quote=str(raw.get("datasheet_quote") or "").strip(),
+                reason=str(raw.get("reason") or "").strip(),
+                resolved_by_type=str(raw.get("resolved_by_type") or "user").strip().lower(),
+                resolved_by_label=str(raw.get("resolved_by_label") or "").strip(),
+                manufacturer=str(raw.get("manufacturer") or "").strip(),
+                base_part_revision_id=base_rev,
+                stale_against_cloud_revision=stale,
+                updated_at=str(raw.get("updated_at") or "").strip(),
+            )
+        )
+    return out
+
+
+def _match_override(
+    ov_index: Dict[Tuple[str, str], InspectorOrgOverride],
+    target_kind: str,
+    candidates: Sequence[str],
+) -> Optional[InspectorOrgOverride]:
+    tk = (target_kind or "").strip().lower()
+    for cand in candidates:
+        key = str(cand or "").strip().lower()
+        if key and (tk, key) in ov_index:
+            return ov_index[(tk, key)]
+    return None
+
+
 def normalize_inspector_snapshot(
     live_payload: Optional[Dict[str, Any]],
     *,
     result_payload: Optional[Dict[str, Any]] = None,
     job_meta: Optional[Dict[str, Any]] = None,
+    org_overrides: Any = None,
 ) -> InspectorSnapshot:
-    """Normalize `/live` (+ optional `/result` and job status metadata) cleanly."""
+    """Normalize `/live` (+ optional `/result`, job metadata, and org overrides) cleanly."""
     live = live_payload if isinstance(live_payload, dict) else {}
     res = result_payload if isinstance(result_payload, dict) else {}
     meta = job_meta if isinstance(job_meta, dict) else {}
     job_obj = live.get("job") if isinstance(live.get("job"), dict) else {}
     ident = live.get("identity") if isinstance(live.get("identity"), dict) else {}
+
+    cloud_rev_id = (
+        _int_or_none(job_obj.get("cached_revision_id"))
+        or _int_or_none(meta.get("cached_revision_id"))
+        or _int_or_none(res.get("cached_revision_id"))
+        or _int_or_none((res.get("revision") or {}).get("id") if isinstance(res.get("revision"), dict) else None)
+    )
+    raw_ov_source = (
+        org_overrides
+        if org_overrides is not None
+        else (live.get("org_overrides") or res.get("org_overrides"))
+    )
+    parsed_overrides = _parse_org_overrides(raw_ov_source, cloud_revision_id=cloud_rev_id)
+    ov_index: Dict[Tuple[str, str], InspectorOrgOverride] = {}
+    for ov in parsed_overrides:
+        pair = (ov.target_kind.lower(), ov.target_key.lower())
+        if pair not in ov_index:
+            ov_index[pair] = ov
 
     job_id = str(job_obj.get("id") or meta.get("id") or res.get("job_id") or "")
     mpn = str(
@@ -548,6 +728,31 @@ def normalize_inspector_snapshot(
             elif h:
                 hist_list.append(str(h))
 
+        v_target_kind = "spec"
+        v_target_key = str(item.get("fact_key") or item.get("target_key") or iid).strip()
+        if kind == "pin":
+            v_target_kind = "pin"
+            v_target_key = str(src.get("pin_number") or (iid.rsplit(":", 1)[-1] if iid.lower().startswith("pin:") else label)).strip()
+        elif kind in ("package", "package_geometry", "two_terminal_package", "package_topology"):
+            v_target_kind = "package"
+            v_target_key = str(src.get("drawing_id") or src.get("package") or label or iid).strip()
+        elif kind == "orderable":
+            v_target_kind = "orderable"
+            v_target_key = str(label or iid).strip()
+
+        matched_ov = _match_override(
+            ov_index,
+            v_target_kind,
+            (
+                v_target_key,
+                iid,
+                label,
+                str(src.get("pin_number") or ""),
+                str(src.get("drawing_id") or ""),
+                str(src.get("package") or ""),
+            ),
+        )
+
         v_rec = InspectorVerificationItem(
             item_id=iid,
             kind=kind,
@@ -564,6 +769,9 @@ def normalize_inspector_snapshot(
             detail=detail,
             checks=tuple(checks_list),
             history=tuple(hist_list),
+            target_kind=v_target_kind,
+            target_key=v_target_key,
+            org_override=matched_ov,
         )
         ver_items_out.append(v_rec)
 
@@ -626,6 +834,11 @@ def normalize_inspector_snapshot(
                 str(s.get("printed") or "").strip(),
             ]
             cite = " · ".join(b for b in cite_bits if b)
+        spec_ov = _match_override(
+            ov_index,
+            "spec",
+            (str(s.get("key") or s.get("fact_key") or ""), sid, param, sym),
+        )
         specs_out.append(
             InspectorSpec(
                 item_id=sid,
@@ -641,6 +854,7 @@ def normalize_inspector_snapshot(
                 citation=cite,
                 note=str(s.get("note") or ""),
                 package=str(s.get("package") or ""),
+                org_override=spec_ov,
             )
         )
 
@@ -670,6 +884,7 @@ def normalize_inspector_snapshot(
             cite = vc
         if not cite and pno:
             cite = f"p. {pno} · Pin {pnum} ({pname})"
+        pin_ov = _match_override(ov_index, "pin", (pnum, f"pin:{pnum}", pname))
         pins_out.append(
             InspectorPin(
                 number=pnum,
@@ -682,6 +897,7 @@ def normalize_inspector_snapshot(
                 page=pno,
                 bbox_norm=bbox,
                 citation=cite,
+                org_override=pin_ov,
             )
         )
 
@@ -703,10 +919,13 @@ def normalize_inspector_snapshot(
         body_summary, dims = _format_body_dims(pkg.get("body"))
         pads = pkg.get("pads") if isinstance(pkg.get("pads"), list) else []
         open_checks = tuple(str(c) for c in (pkg.get("open_checks") or []) if c)
+        pkg_name = str(pkg.get("name") or pkg.get("package") or "Package")
+        pkg_drawing = str(pkg.get("drawing_id") or pkg.get("drawing_identifier") or "")
+        pkg_ov = _match_override(ov_index, "package", (pkg_drawing, pkg_name))
         pkgs_out.append(
             InspectorPackage(
-                name=str(pkg.get("name") or pkg.get("package") or "Package"),
-                drawing_id=str(pkg.get("drawing_id") or pkg.get("drawing_identifier") or ""),
+                name=pkg_name,
+                drawing_id=pkg_drawing,
                 kind=str(pkg.get("kind") or "package_geometry"),
                 status=_normalize_verdict(pkg.get("status") or ("needs_review" if open_checks else "verified")),
                 page=_int_or_none(pkg.get("page")),
@@ -717,6 +936,7 @@ def normalize_inspector_snapshot(
                 dimensions=tuple(dims),
                 open_checks=open_checks,
                 note=str(pkg.get("note") or ""),
+                org_override=pkg_ov,
             )
         )
 
@@ -786,6 +1006,9 @@ def normalize_inspector_snapshot(
         packages=tuple(pkgs_out),
         orderables=tuple(ords_out),
         pdf_pages=tuple(pages_out),
+        org_overrides=tuple(parsed_overrides),
+        org_override_count=len(parsed_overrides),
+        cloud_revision_id=cloud_rev_id,
     )
 
 
@@ -793,24 +1016,44 @@ def filter_verification_items(
     items: Sequence[InspectorVerificationItem],
     mode: str = "all",
 ) -> List[InspectorVerificationItem]:
-    """Filter verification items by UI pill: 'all' | 'verified' | 'needs_review' | 'failed'."""
+    """Filter verification items by UI pill: 'all' | 'verified' | 'needs_review' | 'failed' | 'org_override'."""
     m = (mode or "all").strip().lower()
     if m == "all":
         return list(items)
+    if m == "org_override":
+        return [it for it in items if it.org_override is not None]
     if m == "verified":
-        return [it for it in items if it.verdict == "verified"]
+        return [it for it in items if it.verdict == "verified" and it.org_override is None]
     if m == "needs_review":
-        return [it for it in items if it.verdict == "needs_review"]
+        return [it for it in items if it.verdict == "needs_review" and it.org_override is None]
     if m in ("failed", "withheld", "rejected"):
-        return [it for it in items if it.verdict in ("withheld", "rejected")]
+        return [it for it in items if it.verdict in ("withheld", "rejected") and it.org_override is None]
     return list(items)
 
 
 def format_verification_detail(item: InspectorVerificationItem) -> str:
-    """Format a rich verification drawer explanation with quote, checks, and history."""
+    """Format a rich verification drawer explanation with quote, org override provenance, checks, and history."""
     lines: List[str] = [
-        f"[{item.verdict.upper().replace('_', ' ')}]  {item.label}  ({item.kind})",
+        f"[{item.display_status}]  {item.label}  ({item.kind})",
     ]
+    if item.org_override is not None:
+        ov = item.org_override
+        lines.append("")
+        lines.append("Private Org Override (org-scoped — global Coppr Cloud unchanged):")
+        lines.append(f"  Coppr Cloud Base Status: {item.verdict.upper().replace('_', ' ')}")
+        lines.append(f"  Override Value: {ov.formatted_value()}")
+        lines.append(f"  Resolved By: {ov.resolved_by_display()}")
+        lines.append(f"  Cited Datasheet Page: Page {ov.cited_page}")
+        lines.append(f'  Verbatim Datasheet Quote: "{ov.datasheet_quote}"')
+        lines.append(f"  Reason: {ov.reason}")
+        if ov.stale_against_cloud_revision:
+            rev_txt = f"rev #{ov.base_part_revision_id}" if ov.base_part_revision_id else "an older revision"
+            lines.append(
+                f"  STALE REVISION WARNING: Override was saved against Coppr Cloud {rev_txt}; "
+                "a newer Coppr Cloud revision is now published — re-verify or revert."
+            )
+        lines.append("")
+
     if item.verified_by_label:
         lines.append(f"Method: {item.verified_by_label}")
     cite_bits: List[str] = []
@@ -844,4 +1087,87 @@ def format_verification_detail(item: InspectorVerificationItem) -> str:
         lines.append("Verification History:")
         for h in item.history:
             lines.append(f"  - {h}")
+    return "\n".join(lines)
+
+
+def build_agent_handoff_prompt(
+    snapshot: InspectorSnapshot,
+    item: InspectorVerificationItem,
+    pdf_path: str = "",
+) -> str:
+    """Build a copy-ready structured handoff prompt for any external LLM controlling KiCad.
+
+    Instructs the agent to inspect the actual datasheet PDF page directly,
+    update local KiCad files (.kicad_sym/.kicad_mod) as needed, and persist a
+    page-cited private org override via `coppr_set_org_override` without ever
+    mutating global Coppr Cloud.
+    """
+    target_kind, target_key = canonical_override_target(item)
+    open_checks = [
+        c for c in item.checks
+        if (c.status or "").strip().lower() not in ("pass", "passed")
+    ]
+    cited_page = item.page or (item.org_override.cited_page if item.org_override else None)
+
+    lines: List[str] = [
+        "# Coppr Verification Handoff (Private Org Override)",
+        "",
+        "## Component & Target",
+        f"- MPN: {snapshot.mpn}",
+    ]
+    if snapshot.manufacturer:
+        lines.append(f"- Manufacturer: {snapshot.manufacturer}")
+    if snapshot.job_id:
+        lines.append(f"- Coppr Parse Job ID: {snapshot.job_id}")
+    if snapshot.cloud_revision_id is not None:
+        lines.append(f"- Coppr Cloud Base Revision ID: {snapshot.cloud_revision_id}")
+    lines.append(f"- Target Kind: {target_kind}")
+    lines.append(f"- Target Key: {target_key}")
+    lines.append(f"- Item Label: {item.label}")
+    lines.append(f"- Current Coppr Status: {item.verdict}")
+    lines.append(f"- Cited Datasheet Page: {f'Page {cited_page}' if cited_page else 'Unspecified — locate in PDF'}")
+    lines.append(f"- Datasheet PDF Path: {pdf_path.strip() if pdf_path and pdf_path.strip() else '(open the local datasheet PDF or fetch /v1/jobs/' + (snapshot.job_id or '<job_id>') + '/source)'}")
+    if item.value_summary:
+        lines.append(f"- Extracted Value: {item.value_summary}")
+    if item.printed_line:
+        lines.append(f'- Printed Datasheet Line: "{item.printed_line}"')
+    if item.detail:
+        lines.append(f"- Coppr Note: {item.detail}")
+
+    lines.append("")
+    lines.append("## Open / Unsettled Checks")
+    if open_checks:
+        for chk in open_checks:
+            bits = [f"[{chk.status.upper() or 'OPEN'}] {chk.check}"]
+            if chk.detail:
+                bits.append(chk.detail)
+            if chk.formula:
+                bits.append(f"(rule: {chk.formula})")
+            lines.append("- " + " — ".join(bits))
+    else:
+        lines.append("- None listed (verify the printed value directly on the cited datasheet page).")
+
+    lines.extend([
+        "",
+        "## Required Agent Workflow (Two-Layer Trust Policy)",
+        f"1. Open the actual datasheet PDF at {f'Page {cited_page}' if cited_page else 'the relevant table/drawing page'} and inspect the printed datasheet directly. Do NOT guess or rely on memory.",
+        "2. Verify the exact printed value, pin definition, or package land-pattern geometry on that page.",
+        "3. If local KiCad library/project files (`.kicad_sym` / `.kicad_mod`) need updating for this item, patch them cleanly in the user's KiCad project.",
+        "4. Persist your verified resolution to the user's private organization overlay by calling the Coppr MCP tool `coppr_set_org_override` with:",
+        f'   - `mpn`: "{snapshot.mpn}"',
+        f'   - `target_kind`: "{target_kind}"',
+        f'   - `target_key`: "{target_key}"',
+        "   - `override_value`: <verified JSON object/value>",
+        f"   - `cited_page`: {cited_page if cited_page else '<integer >= 1>'}",
+        '   - `datasheet_quote`: "<verbatim text copied from the cited PDF page>"',
+        '   - `reason`: "<concise explanation of how you verified the open check>"',
+        '   - `resolved_by_type`: "agent"',
+    ])
+    if snapshot.manufacturer:
+        lines.append(f'   - `manufacturer`: "{snapshot.manufacturer}"')
+    if snapshot.cloud_revision_id is not None:
+        lines.append(f"   - `base_part_revision_id`: {snapshot.cloud_revision_id}")
+    lines.append(
+        "5. Do NOT attempt to mutate global Coppr Cloud (`catalog.*`). `coppr_set_org_override` stores this strictly in your team's private org overlay (`org.part_overrides`), syncing automatically across devices, teammates, KiCad Plugin, and MCP."
+    )
     return "\n".join(lines)

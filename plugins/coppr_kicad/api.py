@@ -3,6 +3,10 @@
 Matches the live routes and schemas of https://api.copprlab.com:
   - GET  /health
   - GET  /v1/parts?mpn=<mpn>
+  - GET  /v1/overrides (optional ?mpn=<mpn>)
+  - GET  /v1/parts/{mpn}/overrides
+  - PUT  /v1/parts/{mpn}/overrides
+  - DELETE /v1/parts/{mpn}/overrides/{override_id}
   - POST /v1/search
   - POST /v1/requirements/validate
   - POST /v1/jobs (multipart PDF upload or JSON datasheet_url; supports cached: true)
@@ -205,7 +209,12 @@ def _friendly_error(
             f"Insufficient Coppr credits for this parse job{suffix}. "
             f"Add credits at {CONSOLE_URL}."
         )
-    if status_code == 403 or reason == "insufficient_scope":
+    if status_code == 403 or reason in ("insufficient_scope", "organization_required"):
+        if reason == "organization_required":
+            return (
+                "Private organization overrides require an organization-scoped Coppr API key. "
+                f"Create one at {CONSOLE_URL}."
+            )
         return (
             f"API key lacks the required scope ({detail or 'parts:read or jobs:write'}). "
             f"Update key scopes at {CONSOLE_URL}."
@@ -860,3 +869,105 @@ class CopprApiClient:
         """GET /v1/reviews/{review_id}/result (coppr.pcb_review_api_result/1)."""
         rid = urllib.parse.quote((review_id or "").strip(), safe="")
         return self._request_json("GET", f"/v1/reviews/{rid}/result")
+
+    # -- Private Org-Scoped Part Overrides (/v1/overrides, /v1/parts/{mpn}/overrides)
+
+    def list_org_overrides(self, *, mpn: Optional[str] = None) -> Dict[str, Any]:
+        """GET /v1/overrides or GET /v1/parts/{mpn}/overrides."""
+        needle = (mpn or "").strip()
+        if needle:
+            encoded = urllib.parse.quote(needle, safe="")
+            return self._request_json("GET", f"/v1/parts/{encoded}/overrides")
+        return self._request_json("GET", "/v1/overrides")
+
+    def upsert_org_override(
+        self,
+        *,
+        mpn: str,
+        target_kind: str,
+        target_key: str,
+        override_value: Any,
+        cited_page: int,
+        datasheet_quote: str,
+        reason: str,
+        resolved_by_type: str = "user",
+        resolved_by_label: str = "",
+        manufacturer: Optional[str] = None,
+        base_part_revision_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """PUT /v1/parts/{mpn}/overrides (never auto-retried; never mutates global Coppr Cloud)."""
+        clean_mpn = (mpn or "").strip()
+        if not clean_mpn:
+            raise CopprApiError("MPN is required to save an org override.", status_code=400, reason="bad_request")
+        clean_kind = (target_kind or "").strip().lower()
+        if clean_kind not in ("spec", "pin", "package", "orderable"):
+            raise CopprApiError(
+                "target_kind must be one of 'spec', 'pin', 'package', or 'orderable'.",
+                status_code=400,
+                reason="bad_request",
+            )
+        clean_key = (target_key or "").strip()
+        if not clean_key:
+            raise CopprApiError("target_key is required.", status_code=400, reason="bad_request")
+        if override_value is None:
+            raise CopprApiError("override_value is required.", status_code=400, reason="bad_request")
+        if isinstance(cited_page, bool) or not isinstance(cited_page, int) or cited_page < 1:
+            raise CopprApiError("cited_page must be an integer >= 1.", status_code=400, reason="bad_request")
+        clean_quote = (datasheet_quote or "").strip()
+        if not clean_quote:
+            raise CopprApiError("datasheet_quote is required.", status_code=400, reason="bad_request")
+        clean_reason = (reason or "").strip()
+        if not clean_reason:
+            raise CopprApiError("reason is required.", status_code=400, reason="bad_request")
+        clean_actor = (resolved_by_type or "user").strip().lower()
+        if clean_actor not in ("user", "agent"):
+            raise CopprApiError("resolved_by_type must be 'user' or 'agent'.", status_code=400, reason="bad_request")
+
+        payload: Dict[str, Any] = {
+            "target_kind": clean_kind,
+            "target_key": clean_key,
+            "override_value": override_value,
+            "cited_page": cited_page,
+            "datasheet_quote": clean_quote,
+            "reason": clean_reason,
+            "resolved_by_type": clean_actor,
+            "resolved_by_label": (resolved_by_label or "").strip()[:200],
+        }
+        if manufacturer and manufacturer.strip():
+            payload["manufacturer"] = manufacturer.strip()
+        if base_part_revision_id is not None:
+            if isinstance(base_part_revision_id, bool) or not isinstance(base_part_revision_id, int) or base_part_revision_id < 1:
+                raise CopprApiError(
+                    "base_part_revision_id must be an integer >= 1.",
+                    status_code=400,
+                    reason="bad_request",
+                )
+            payload["base_part_revision_id"] = base_part_revision_id
+
+        encoded = urllib.parse.quote(clean_mpn, safe="")
+        raw = json.dumps(payload).encode("utf-8")
+        return self._request_json(
+            "PUT",
+            f"/v1/parts/{encoded}/overrides",
+            body=raw,
+            content_type="application/json",
+            allow_retry=False,
+        )
+
+    def delete_org_override(self, *, mpn: str, override_id: str) -> Dict[str, Any]:
+        """DELETE /v1/parts/{mpn}/overrides/{override_id}."""
+        clean_mpn = (mpn or "").strip()
+        clean_id = (override_id or "").strip()
+        if not clean_mpn or not clean_id:
+            raise CopprApiError(
+                "mpn and override_id are required to revert an org override.",
+                status_code=400,
+                reason="bad_request",
+            )
+        encoded_mpn = urllib.parse.quote(clean_mpn, safe="")
+        encoded_id = urllib.parse.quote(clean_id, safe="")
+        return self._request_json(
+            "DELETE",
+            f"/v1/parts/{encoded_mpn}/overrides/{encoded_id}",
+            allow_retry=False,
+        )

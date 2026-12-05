@@ -7,6 +7,7 @@ stays clean and compact.
 from __future__ import annotations
 
 import io
+import json
 import threading
 import webbrowser
 from collections import OrderedDict
@@ -20,6 +21,8 @@ from .inspector_model import (
     InspectorSnapshot,
     InspectorSpec,
     InspectorVerificationItem,
+    build_agent_handoff_prompt,
+    canonical_override_target,
     compute_fit_scale,
     filter_verification_items,
     format_verification_detail,
@@ -341,6 +344,7 @@ if wx is not None:
             self._visible_specs: List[InspectorSpec] = []
             self._visible_pins: List[InspectorPin] = []
             self._visible_ver_items: List[InspectorVerificationItem] = []
+            self._selected_ver_item: Optional[InspectorVerificationItem] = None
             self._ver_filter_mode: str = "all"
 
             self.Bind(wx.EVT_CLOSE, self._on_close)
@@ -636,6 +640,7 @@ if wx is not None:
                 ("verified", "Verified"),
                 ("needs_review", "Needs Review"),
                 ("failed", "Failed / Withheld"),
+                ("org_override", "Org Overrides"),
             ):
                 btn = wx.Button(tab, label=label)
                 btn.Bind(wx.EVT_BUTTON, lambda _e, m=key: self._set_ver_filter(m))
@@ -645,23 +650,43 @@ if wx is not None:
 
             self._ver_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
             for idx, (head, width) in enumerate([
-                ("Status", 116),
-                ("Item / Parameter", 205),
+                ("Status", 122),
+                ("Item / Parameter", 200),
                 ("Kind", 92),
-                ("Formula / Explanation", 295),
+                ("Formula / Explanation", 290),
             ]):
                 self._ver_list.InsertColumn(idx, head, width=width)
             self._ver_list.Bind(wx.EVT_LIST_ITEM_SELECTED, self._on_select_ver_item)
             vbox.Add(self._ver_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
-            # Rich verification detail drawer
+            # Evidence drawer header + compact Org Override & AI Agent handoff actions
+            drawer_hdr = wx.BoxSizer(wx.HORIZONTAL)
             drawer_lbl = wx.StaticText(
                 tab,
                 label=escape_wx_label("Verification Evidence, Deterministic Formulas & Check History"),
             )
             drawer_lbl.SetFont(make_font(drawer_lbl.GetFont(), delta=-1, bold=True))
             drawer_lbl.SetForegroundColour(colour("ink"))
-            vbox.Add(drawer_lbl, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 4)
+
+            self._resolve_override_btn = style_primary_button(
+                wx.Button(tab, label="Resolve (Org Override)...")
+            )
+            self._resolve_override_btn.Disable()
+            self._resolve_override_btn.Bind(wx.EVT_BUTTON, self._on_resolve_override)
+
+            self._revert_override_btn = wx.Button(tab, label="Revert Override")
+            self._revert_override_btn.Disable()
+            self._revert_override_btn.Bind(wx.EVT_BUTTON, self._on_revert_override)
+
+            self._copy_agent_btn = wx.Button(tab, label="Copy for AI Agent")
+            self._copy_agent_btn.Disable()
+            self._copy_agent_btn.Bind(wx.EVT_BUTTON, self._on_copy_for_agent)
+
+            drawer_hdr.Add(drawer_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            drawer_hdr.Add(self._resolve_override_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+            drawer_hdr.Add(self._revert_override_btn, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 5)
+            drawer_hdr.Add(self._copy_agent_btn, 0, wx.ALIGN_CENTER_VERTICAL)
+            vbox.Add(drawer_hdr, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
 
             self._ver_detail_txt = wx.TextCtrl(
                 tab,
@@ -760,7 +785,25 @@ if wx is not None:
                         res_doc = client.get_job_result(self._job_id, include_cost=True)
                     except CopprApiError:
                         res_doc = None
-                return normalize_inspector_snapshot(live_doc, result_payload=res_doc, job_meta=meta)
+                mpn_lookup = str(
+                    ((live_doc or {}).get("identity") or {}).get("mpn")
+                    or meta.get("mpn")
+                    or (res_doc or {}).get("mpn")
+                    or self._job_meta.get("mpn")
+                    or ""
+                ).strip()
+                org_overrides_doc: Optional[Dict[str, Any]] = None
+                if mpn_lookup:
+                    try:
+                        org_overrides_doc = client.list_org_overrides(mpn=mpn_lookup)
+                    except CopprApiError:
+                        org_overrides_doc = None
+                return normalize_inspector_snapshot(
+                    live_doc,
+                    result_payload=res_doc,
+                    job_meta=meta,
+                    org_overrides=org_overrides_doc,
+                )
 
             def on_ok(snap: InspectorSnapshot) -> None:
                 self._refresh_btn.Enable()
@@ -803,10 +846,13 @@ if wx is not None:
                     fg_name="dark_amber_fg",
                 )
 
+            counts_txt = f"{snap.verified_count} verified · {snap.needs_review_count} review"
+            if snap.org_override_count > 0:
+                counts_txt += f" · {snap.org_override_count} org override"
             self._counts_pill.set_text(
-                f"{snap.verified_count} verified · {snap.needs_review_count} review",
-                bg_name="header_pill_bg",
-                fg_name="header_pill_fg",
+                counts_txt,
+                bg_name="dark_indigo_bg" if snap.org_override_count > 0 else "header_pill_bg",
+                fg_name="dark_indigo_fg" if snap.org_override_count > 0 else "header_pill_fg",
             )
             self._cost_pill.set_text(
                 "CACHED · $0.00" if snap.cached else (snap.cost_short or "-"),
@@ -873,10 +919,16 @@ if wx is not None:
                 self._visible_specs.append(sp)
                 row = self._specs_list.InsertItem(self._specs_list.GetItemCount(), sp.section_label)
                 self._specs_list.SetItem(row, 1, sp.parameter)
-                self._specs_list.SetItem(row, 2, sp.value_text)
+                val_txt = sp.org_override.formatted_value() if sp.org_override is not None else sp.value_text
+                self._specs_list.SetItem(row, 2, val_txt)
                 self._specs_list.SetItem(row, 3, sp.condition or "-")
-                self._specs_list.SetItem(row, 4, sp.status.replace("_", " "))
-                style_list_row(self._specs_list, row, tone=semantic_tone_for_status(sp.status))
+                self._specs_list.SetItem(row, 4, sp.display_status)
+                style_list_row(
+                    self._specs_list,
+                    row,
+                    tone=semantic_tone_for_status(sp.effective_status),
+                    bold=(sp.org_override is not None),
+                )
 
         def _render_pins_table(self) -> None:
             self._pins_list.DeleteAllItems()
@@ -887,20 +939,27 @@ if wx is not None:
                 self._pins_list.SetItem(row, 2, pin.electrical_type)
                 self._pins_list.SetItem(row, 3, pin.signal_role or pin.package or "-")
                 self._pins_list.SetItem(row, 4, pin.description or "-")
-                self._pins_list.SetItem(row, 5, pin.status.replace("_", " "))
-                style_list_row(self._pins_list, row, tone=semantic_tone_for_status(pin.status))
+                self._pins_list.SetItem(row, 5, pin.display_status)
+                style_list_row(
+                    self._pins_list,
+                    row,
+                    tone=semantic_tone_for_status(pin.effective_status),
+                    bold=(pin.org_override is not None),
+                )
 
         def _update_ver_filter_labels(self) -> None:
             items = self._snapshot.verification_items
             c_all = len(items)
-            c_ver = sum(1 for x in items if x.verdict == "verified")
-            c_rev = sum(1 for x in items if x.verdict == "needs_review")
-            c_fail = sum(1 for x in items if x.verdict in ("withheld", "rejected"))
+            c_ver = sum(1 for x in items if x.verdict == "verified" and x.org_override is None)
+            c_rev = sum(1 for x in items if x.verdict == "needs_review" and x.org_override is None)
+            c_fail = sum(1 for x in items if x.verdict in ("withheld", "rejected") and x.org_override is None)
+            c_ov = sum(1 for x in items if x.org_override is not None)
             labels = {
                 "all": f"All ({c_all})",
                 "verified": f"Verified ({c_ver})",
                 "needs_review": f"Needs Review ({c_rev})",
                 "failed": f"Failed ({c_fail})",
+                "org_override": f"Org Overrides ({c_ov})",
             }
             for key, btn in self._ver_filter_btns.items():
                 btn.SetLabel(labels[key])
@@ -917,14 +976,19 @@ if wx is not None:
                 self._snapshot.verification_items, self._ver_filter_mode
             )
             for item in self._visible_ver_items:
-                summary = item.detail or item.verified_by_label or item.value_summary or "-"
-                if item.checks and not item.detail:
-                    first_formula = next((c.formula for c in item.checks if c.formula), "")
-                    if first_formula:
-                        summary = first_formula
+                if item.org_override is not None:
+                    ov = item.org_override
+                    stale_note = " [STALE vs Cloud rev]" if ov.stale_against_cloud_revision else ""
+                    summary = f"p. {ov.cited_page} · {ov.resolved_by_display()} · {ov.reason}{stale_note}"
+                else:
+                    summary = item.detail or item.verified_by_label or item.value_summary or "-"
+                    if item.checks and not item.detail:
+                        first_formula = next((c.formula for c in item.checks if c.formula), "")
+                        if first_formula:
+                            summary = first_formula
                 row = self._ver_list.InsertItem(
                     self._ver_list.GetItemCount(),
-                    item.verdict.upper().replace("_", " "),
+                    item.display_status,
                 )
                 self._ver_list.SetItem(row, 1, item.label)
                 self._ver_list.SetItem(row, 2, item.kind.replace("_", " "))
@@ -932,13 +996,16 @@ if wx is not None:
                 style_list_row(
                     self._ver_list,
                     row,
-                    tone=semantic_tone_for_status(item.verdict),
-                    bold=(item.verdict in ("withheld", "rejected")),
+                    tone=semantic_tone_for_status(item.effective_status),
+                    bold=(item.org_override is not None or item.verdict in ("withheld", "rejected")),
                 )
             if self._visible_ver_items:
-                self._ver_detail_txt.SetValue(format_verification_detail(self._visible_ver_items[0]))
+                self._selected_ver_item = self._visible_ver_items[0]
+                self._ver_detail_txt.SetValue(format_verification_detail(self._selected_ver_item))
             else:
+                self._selected_ver_item = None
                 self._ver_detail_txt.SetValue("No verification items match the active filter.")
+            self._sync_ver_action_buttons()
 
         def _render_package_tab(self) -> None:
             self._pkg_dims_list.DeleteAllItems()
@@ -1035,10 +1102,12 @@ if wx is not None:
             if idx < 0 or idx >= len(self._visible_ver_items):
                 return
             item = self._visible_ver_items[idx]
+            self._selected_ver_item = item
+            self._sync_ver_action_buttons()
             self._ver_detail_txt.SetValue(format_verification_detail(item))
             self._ver_detail_txt.ShowPosition(0)
             if item.page:
-                tag = item.verdict.replace("_", " ").title()
+                tag = item.display_status
                 cite_parts = [f"p. {item.page}"]
                 if item.table_title:
                     cite_parts.append(item.table_title)
@@ -1173,7 +1242,118 @@ if wx is not None:
 
             self._run_async(f"page-{target_page}", task, on_ok, on_err)
 
-        # -- Actions: Re-verify, Playground, Quick Import ---------------------
+        # -- Actions: Org Overrides, AI Agent Handoff, Re-verify, Playground --
+
+        def _sync_ver_action_buttons(self) -> None:
+            item = self._selected_ver_item
+            has_item = item is not None
+            has_override = bool(item is not None and item.org_override is not None and item.org_override.override_id)
+            self._resolve_override_btn.Enable(has_item)
+            self._revert_override_btn.Enable(has_override)
+            self._copy_agent_btn.Enable(has_item)
+
+        def _on_resolve_override(self, _event: Any) -> None:
+            item = self._selected_ver_item
+            if item is None:
+                return
+            dlg = OrgOverrideModalDialog(self, snapshot=self._snapshot, item=item)
+            try:
+                if dlg.ShowModal() != wx.ID_OK:
+                    return
+                payload = dlg.get_payload()
+            finally:
+                dlg.Destroy()
+
+            self._resolve_override_btn.Disable()
+            self._set_footer(f"Saving private org override for {self._snapshot.mpn} ({payload['target_key']})...")
+
+            def task() -> Dict[str, Any]:
+                return self._api_factory().upsert_org_override(
+                    mpn=self._snapshot.mpn,
+                    target_kind=payload["target_kind"],
+                    target_key=payload["target_key"],
+                    override_value=payload["override_value"],
+                    cited_page=payload["cited_page"],
+                    datasheet_quote=payload["datasheet_quote"],
+                    reason=payload["reason"],
+                    resolved_by_type="user",
+                    resolved_by_label=payload["resolved_by_label"],
+                    manufacturer=self._snapshot.manufacturer or None,
+                    base_part_revision_id=self._snapshot.cloud_revision_id,
+                )
+
+            def on_ok(_saved: Dict[str, Any]) -> None:
+                self._set_footer("Saved private org override (global Coppr Cloud unchanged). Refreshing Inspector...")
+                self._load_snapshot_async()
+
+            def on_err(exc: Exception) -> None:
+                self._sync_ver_action_buttons()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_footer(msg)
+                wx.MessageBox(msg, "Save Org Override Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("save-override", task, on_ok, on_err)
+
+        def _on_revert_override(self, _event: Any) -> None:
+            item = self._selected_ver_item
+            if item is None or item.org_override is None or not item.org_override.override_id:
+                return
+            ov = item.org_override
+            confirm = wx.MessageBox(
+                f"Revert private org override for '{item.label}' ({ov.target_kind}: {ov.target_key})?\n\n"
+                "This restores Coppr Cloud's base status for your organization.",
+                "Revert Org Override",
+                wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+                parent=self,
+            )
+            if confirm != wx.YES:
+                return
+
+            self._revert_override_btn.Disable()
+            self._set_footer(f"Reverting private org override for {item.label}...")
+
+            def task() -> Dict[str, Any]:
+                return self._api_factory().delete_org_override(
+                    mpn=ov.mpn or self._snapshot.mpn,
+                    override_id=ov.override_id,
+                )
+
+            def on_ok(_deleted: Dict[str, Any]) -> None:
+                self._set_footer("Reverted org override — Coppr Cloud base status restored. Refreshing...")
+                self._load_snapshot_async()
+
+            def on_err(exc: Exception) -> None:
+                self._sync_ver_action_buttons()
+                msg = exc.friendly_message if isinstance(exc, CopprApiError) else str(exc)
+                self._set_footer(msg)
+                wx.MessageBox(msg, "Revert Org Override Failed", wx.OK | wx.ICON_ERROR, parent=self)
+
+            self._run_async("delete-override", task, on_ok, on_err)
+
+        def _on_copy_for_agent(self, _event: Any) -> None:
+            item = self._selected_ver_item
+            if item is None:
+                return
+            prompt_text = build_agent_handoff_prompt(self._snapshot, item)
+            copied = False
+            if wx.TheClipboard.Open():
+                try:
+                    wx.TheClipboard.SetData(wx.TextDataObject(prompt_text))
+                    wx.TheClipboard.Flush()
+                    copied = True
+                finally:
+                    wx.TheClipboard.Close()
+            if copied:
+                self._set_footer(
+                    f"Copied AI Agent handoff prompt for '{item.label}' — paste into Claude Code, Cursor, or Codex."
+                )
+            else:
+                wx.MessageBox(
+                    "Could not open system clipboard.",
+                    "Copy Failed",
+                    wx.OK | wx.ICON_WARNING,
+                    parent=self,
+                )
 
         def _on_reverify(self, _event: Any) -> None:
             if not self._job_id:
@@ -1208,6 +1388,158 @@ if wx is not None:
 
         def _set_footer(self, text: str) -> None:
             self._footer_status.SetLabel(escape_wx_label(text))
+
+
+    class OrgOverrideModalDialog(wx.Dialog):
+        """Clean modal to record a page-cited private org override without mutating Coppr Cloud."""
+
+        def __init__(
+            self,
+            parent: Optional[wx.Window],
+            *,
+            snapshot: InspectorSnapshot,
+            item: InspectorVerificationItem,
+        ) -> None:
+            super().__init__(
+                parent,
+                title=f"Resolve (Org Override) — {snapshot.mpn}",
+                style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+                size=(580, 480),
+            )
+            self.SetMinSize((480, 420))
+            self._target_kind, self._target_key = canonical_override_target(item)
+            self._payload: Dict[str, Any] = {}
+
+            existing = item.org_override
+            init_page = existing.cited_page if existing else (item.page or 1)
+            if existing is not None:
+                init_value = (
+                    json.dumps(existing.override_value, ensure_ascii=False)
+                    if isinstance(existing.override_value, (dict, list))
+                    else str(existing.override_value)
+                )
+                init_quote = existing.datasheet_quote
+                init_reason = existing.reason
+                init_actor = existing.resolved_by_label or "kicad-inspector"
+            else:
+                init_value = item.value_summary or ""
+                init_quote = item.printed_line or ""
+                init_reason = ""
+                init_actor = "kicad-inspector"
+
+            panel = wx.Panel(self)
+            panel.SetBackgroundColour(colour("canvas_bg"))
+            root = wx.BoxSizer(wx.VERTICAL)
+
+            banner = wx.Panel(panel)
+            banner.SetBackgroundColour(colour("indigo_bg"))
+            b_sizer = wx.BoxSizer(wx.VERTICAL)
+            b_title = wx.StaticText(
+                banner,
+                label=escape_wx_label(f"Private Org Override: {item.label} ({self._target_kind}: {self._target_key})"),
+            )
+            b_title.SetFont(make_font(b_title.GetFont(), bold=True))
+            b_title.SetForegroundColour(colour("indigo_fg"))
+            b_sub = wx.StaticText(
+                banner,
+                label="Synced across your organization (KiCad, teammates, MCP). Global Coppr Cloud stays untouched.",
+            )
+            b_sub.SetFont(make_font(b_sub.GetFont(), delta=-1))
+            b_sub.SetForegroundColour(colour("muted"))
+            b_sizer.Add(b_title, 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            b_sizer.Add(b_sub, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM | wx.TOP, 6)
+            banner.SetSizer(b_sizer)
+            root.Add(banner, 0, wx.EXPAND)
+            root.Add(make_accent_line(panel, height=2, colour_name="indigo_fg"), 0, wx.EXPAND)
+
+            form = wx.FlexGridSizer(cols=2, vgap=8, hgap=10)
+            form.AddGrowableCol(1, 1)
+            form.AddGrowableRow(2, 1)
+            form.AddGrowableRow(3, 1)
+
+            page_lbl = wx.StaticText(panel, label="Cited Datasheet Page (>= 1):")
+            page_lbl.SetForegroundColour(colour("ink"))
+            self._page_spin = wx.SpinCtrl(panel, min=1, max=9999, initial=max(1, int(init_page)))
+            form.Add(page_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+            form.Add(self._page_spin, 0)
+
+            val_lbl = wx.StaticText(panel, label="Verified Value (text or JSON):")
+            val_lbl.SetForegroundColour(colour("ink"))
+            self._value_txt = wx.TextCtrl(panel, value=init_value)
+            form.Add(val_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+            form.Add(self._value_txt, 1, wx.EXPAND)
+
+            quote_lbl = wx.StaticText(panel, label="Verbatim Datasheet Quote:")
+            quote_lbl.SetForegroundColour(colour("ink"))
+            self._quote_txt = wx.TextCtrl(panel, value=init_quote, style=wx.TE_MULTILINE, size=(-1, 76))
+            form.Add(quote_lbl, 0, wx.TOP, 4)
+            form.Add(self._quote_txt, 1, wx.EXPAND)
+
+            reason_lbl = wx.StaticText(panel, label="Engineering Reason:")
+            reason_lbl.SetForegroundColour(colour("ink"))
+            self._reason_txt = wx.TextCtrl(panel, value=init_reason, style=wx.TE_MULTILINE, size=(-1, 68))
+            form.Add(reason_lbl, 0, wx.TOP, 4)
+            form.Add(self._reason_txt, 1, wx.EXPAND)
+
+            actor_lbl = wx.StaticText(panel, label="Resolved By Label:")
+            actor_lbl.SetForegroundColour(colour("ink"))
+            self._actor_txt = wx.TextCtrl(panel, value=init_actor)
+            form.Add(actor_lbl, 0, wx.ALIGN_CENTER_VERTICAL)
+            form.Add(self._actor_txt, 1, wx.EXPAND)
+
+            root.Add(form, 1, wx.EXPAND | wx.ALL, 12)
+
+            btns = wx.BoxSizer(wx.HORIZONTAL)
+            cancel_btn = wx.Button(panel, wx.ID_CANCEL, label="Cancel")
+            save_btn = style_primary_button(wx.Button(panel, wx.ID_OK, label="Save Org Override"))
+            save_btn.Bind(wx.EVT_BUTTON, self._on_save)
+            btns.AddStretchSpacer(1)
+            btns.Add(cancel_btn, 0, wx.RIGHT, 8)
+            btns.Add(save_btn, 0)
+            root.Add(btns, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+            panel.SetSizer(root)
+            self.CentreOnParent()
+
+        def _on_save(self, _event: Any) -> None:
+            page = int(self._page_spin.GetValue())
+            raw_val = self._value_txt.GetValue().strip()
+            quote = self._quote_txt.GetValue().strip()
+            reason = self._reason_txt.GetValue().strip()
+            actor = self._actor_txt.GetValue().strip()
+
+            if page < 1:
+                wx.MessageBox("Cited datasheet page must be >= 1.", "Validation Error", wx.OK | wx.ICON_WARNING, parent=self)
+                return
+            if not raw_val:
+                wx.MessageBox("Enter the verified value from the datasheet.", "Validation Error", wx.OK | wx.ICON_WARNING, parent=self)
+                return
+            if not quote:
+                wx.MessageBox("Enter the verbatim quote from the cited datasheet page.", "Validation Error", wx.OK | wx.ICON_WARNING, parent=self)
+                return
+            if not reason:
+                wx.MessageBox("Enter a brief engineering reason for this override.", "Validation Error", wx.OK | wx.ICON_WARNING, parent=self)
+                return
+
+            try:
+                parsed_value: Any = json.loads(raw_val)
+            except ValueError:
+                parsed_value = {"value": raw_val}
+
+            self._payload = {
+                "target_kind": self._target_kind,
+                "target_key": self._target_key,
+                "override_value": parsed_value,
+                "cited_page": page,
+                "datasheet_quote": quote,
+                "reason": reason,
+                "resolved_by_label": actor,
+            }
+            self.EndModal(wx.ID_OK)
+
+        def get_payload(self) -> Dict[str, Any]:
+            return dict(self._payload)
 else:  # pragma: no cover - exercised outside KiCad
     DatasheetPageCanvas = None  # type: ignore[assignment]
     DatasheetInspectorDialog = None  # type: ignore[assignment]
+    OrgOverrideModalDialog = None  # type: ignore[assignment]

@@ -10,7 +10,8 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
+import uuid
 
 from plugins.coppr_kicad.api import CopprApiClient, CopprApiError
 from tests.fixtures import (
@@ -86,6 +87,7 @@ class _MockCopprState:
         self.last_multipart_body = b""
         self.last_review_multipart_body = b""
         self.export_zip = build_sample_export_zip(draft_footprint=False, include_kicad=True)
+        self.org_overrides: Dict[tuple, Dict[str, Any]] = {}
         self.review_result_doc = sample_pcb_review_api_result_json()
         self.reviews: Dict[str, Dict[str, Any]] = {
             "rev_a1b2c3d4e5f6789012345678": {
@@ -166,6 +168,27 @@ def _make_handler(state: _MockCopprState):
                     return
                 self._send_json(200, {"status": "ok", "version": "0.1.0", "workers": 2})
                 return
+
+            if path == "/v1/overrides":
+                if not self._check_auth("parts:read"):
+                    return
+                mpn_q = (qs.get("mpn") or [""])[0].strip().upper()
+                rows = [
+                    r for r in state.org_overrides.values()
+                    if not mpn_q or r["mpn"].upper() == mpn_q
+                ]
+                self._send_json(200, {"organization_id": "11111111-1111-4111-8111-111111111111", "mpn": mpn_q or None, "overrides": rows, "count": len(rows)})
+                return
+
+            if path.startswith("/v1/parts/") and path.endswith("/overrides"):
+                if not self._check_auth("parts:read"):
+                    return
+                parts_seg = path.strip("/").split("/")
+                if len(parts_seg) == 4:
+                    mpn_p = unquote(parts_seg[2]).strip()
+                    rows = [r for r in state.org_overrides.values() if r["mpn"].upper() == mpn_p.upper()]
+                    self._send_json(200, {"organization_id": "11111111-1111-4111-8111-111111111111", "mpn": mpn_p, "overrides": rows, "count": len(rows)})
+                    return
 
             if path == "/v1/parts":
                 if not self._check_auth("parts:read"):
@@ -412,6 +435,61 @@ def _make_handler(state: _MockCopprState):
 
             self._send_json(404, {"detail": "not found", "reason": "not_found"})
 
+        def do_PUT(self) -> None:  # noqa: N802
+            cl = self.headers.get("Content-Length")
+            if cl is None or not cl.isdigit():
+                self._send_json(411, {"detail": "a request body needs its Content-Length", "reason": "length_required"})
+                return
+            raw = self.rfile.read(int(cl))
+            path = urlparse(self.path).path
+            if path.startswith("/v1/parts/") and path.endswith("/overrides"):
+                if not self._check_auth("jobs:write"):
+                    return
+                parts_seg = path.strip("/").split("/")
+                if len(parts_seg) == 4:
+                    mpn_p = unquote(parts_seg[2]).strip()
+                    body = json.loads(raw.decode("utf-8"))
+                    key = (mpn_p.upper(), body["target_kind"], body["target_key"])
+                    existing = state.org_overrides.get(key)
+                    rec = {
+                        "id": existing["id"] if existing else str(uuid.uuid4()),
+                        "organization_id": "11111111-1111-4111-8111-111111111111",
+                        "mpn": mpn_p,
+                        "manufacturer": body.get("manufacturer"),
+                        "base_part_revision_id": body.get("base_part_revision_id"),
+                        "target_kind": body["target_kind"],
+                        "target_key": body["target_key"],
+                        "override_value": body["override_value"],
+                        "cited_page": body["cited_page"],
+                        "datasheet_quote": body["datasheet_quote"],
+                        "reason": body["reason"],
+                        "resolved_by_type": body.get("resolved_by_type", "user"),
+                        "resolved_by_label": body.get("resolved_by_label", ""),
+                        "created_at": "2026-12-05T06:00:00+00:00",
+                        "updated_at": "2026-12-05T06:00:00+00:00",
+                    }
+                    state.org_overrides[key] = rec
+                    self._send_json(200, rec)
+                    return
+            self._send_json(404, {"detail": "not found", "reason": "not_found"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            parts_seg = path.strip("/").split("/")
+            if len(parts_seg) == 5 and parts_seg[0] == "v1" and parts_seg[1] == "parts" and parts_seg[3] == "overrides":
+                if not self._check_auth("jobs:write"):
+                    return
+                mpn_p = unquote(parts_seg[2]).strip().upper()
+                oid = unquote(parts_seg[4]).strip()
+                for k, rec in list(state.org_overrides.items()):
+                    if rec["mpn"].upper() == mpn_p and rec["id"] == oid:
+                        del state.org_overrides[k]
+                        self._send_json(200, {"deleted": True, "id": oid})
+                        return
+                self._send_json(404, {"detail": "override not found", "reason": "not_found"})
+                return
+            self._send_json(404, {"detail": "not found", "reason": "not_found"})
+
     return Handler
 
 
@@ -641,6 +719,84 @@ class ApiClientIntegrationTests(unittest.TestCase):
             with self.assertRaises(CopprApiError) as ctx_bad:
                 client.submit_review(bad)
             self.assertEqual(ctx_bad.exception.reason, "bad_zip")
+
+    def test_org_overrides_list_upsert_delete_and_validation(self) -> None:
+        self.state.org_overrides.clear()
+        client = self._client(VALID_KEY)
+        ro_client = self._client(READ_ONLY_KEY)
+
+        # Upsert a page-cited private org override
+        saved = client.upsert_org_override(
+            mpn="TPS54331DR",
+            target_kind="spec",
+            target_key="electrical.switching_frequency",
+            override_value={"min": 510, "typ": 570, "max": 630, "unit": "kHz"},
+            cited_page=6,
+            datasheet_quote="fSW | Switching frequency | 510 | 570 | 630 | kHz",
+            reason="Verified directly on datasheet p.6 Table 6-5",
+            resolved_by_type="user",
+            resolved_by_label="alice@acme.test",
+            manufacturer="Texas Instruments",
+            base_part_revision_id=311,
+        )
+        oid = saved["id"]
+        self.assertEqual(saved["mpn"], "TPS54331DR")
+        self.assertEqual(saved["cited_page"], 6)
+
+        # Update in-place preserves same UUID
+        updated = client.upsert_org_override(
+            mpn="tps54331dr",
+            target_kind="spec",
+            target_key="electrical.switching_frequency",
+            override_value={"typ": 570, "unit": "kHz"},
+            cited_page=7,
+            datasheet_quote="fSW typ 570 kHz",
+            reason="Updated citation page",
+        )
+        self.assertEqual(updated["id"], oid)
+        self.assertEqual(updated["cited_page"], 7)
+
+        # List all and filtered by MPN (parts:read key works cleanly)
+        listed_all = ro_client.list_org_overrides()
+        self.assertEqual(listed_all["count"], 1)
+        listed_mpn = ro_client.list_org_overrides(mpn="TPS54331DR")
+        self.assertEqual(listed_mpn["count"], 1)
+        self.assertEqual(listed_mpn["overrides"][0]["id"], oid)
+
+        # Read-only key cannot write or delete
+        with self.assertRaises(CopprApiError) as ctx_ro:
+            ro_client.delete_org_override(mpn="TPS54331DR", override_id=oid)
+        self.assertEqual(ctx_ro.exception.status_code, 403)
+
+        # Client-side validation catches missing cited_page / quote / reason before HTTP call
+        for bad_kwargs in (
+            dict(cited_page=0),
+            dict(datasheet_quote="   "),
+            dict(reason=""),
+            dict(target_kind="bogus"),
+            dict(override_value=None),
+        ):
+            base = dict(
+                mpn="TPS54331DR",
+                target_kind="spec",
+                target_key="k",
+                override_value={"v": 1},
+                cited_page=2,
+                datasheet_quote="q",
+                reason="r",
+            )
+            base.update(bad_kwargs)
+            with self.assertRaises(CopprApiError) as ctx_v:
+                client.upsert_org_override(**base)
+            self.assertEqual(ctx_v.exception.status_code, 400)
+
+        # Delete override cleanly
+        deleted = client.delete_org_override(mpn="TPS54331DR", override_id=oid)
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(client.list_org_overrides(mpn="TPS54331DR")["count"], 0)
+        with self.assertRaises(CopprApiError) as ctx404:
+            client.delete_org_override(mpn="TPS54331DR", override_id=oid)
+        self.assertEqual(ctx404.exception.status_code, 404)
 
 
 if __name__ == "__main__":

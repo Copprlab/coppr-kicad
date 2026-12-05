@@ -46,6 +46,8 @@ PALETTE = {
     "green_bg": (232, 245, 238),      # #E8F5EE
     "teal_fg": (15, 109, 110),        # #0F6D6E cached ($0.00)
     "teal_bg": (228, 245, 245),       # #E4F5F5
+    "indigo_fg": (44, 70, 148),       # #2C4694 ORG OVERRIDE (distinct from Coppr VERIFIED green)
+    "indigo_bg": (235, 240, 253),     # #EBF0FD
     "bronze_fg": (154, 78, 28),       # #9A4E1C needs_review / running / FIX BEFORE FAB / Tier 2
     "bronze_bg": (252, 242, 232),     # #FCF2E8
     "crimson_fg": (166, 30, 52),      # #A61E34 failed / withheld / DO NOT FAB / Tier 1
@@ -56,6 +58,8 @@ PALETTE = {
     "dark_green_fg": (122, 231, 169), # #7AE7A9
     "dark_teal_bg": (19, 54, 58),     # #13363A
     "dark_teal_fg": (118, 226, 228),  # #76E2E4
+    "dark_indigo_bg": (28, 38, 74),   # #1C264A
+    "dark_indigo_fg": (157, 188, 255),# #9DBCFF
     "dark_amber_bg": (61, 41, 22),    # #3D2916
     "dark_amber_fg": (247, 190, 126), # #F7BE7E
     "dark_crimson_bg": (66, 23, 30),  # #42171E
@@ -78,6 +82,8 @@ def semantic_tone_for_status(status: str) -> str:
     s = str(status or "").strip().lower()
     if s in ("cached",):
         return "teal"
+    if s in ("org_override", "org override"):
+        return "indigo"
     if s in ("verified", "succeeded", "ship", "active", "pass", "passed", "done", "connected"):
         return "green"
     if s in ("needs_review", "running", "queued", "fix_before_fab", "tier 2", "high_risk", "pending"):
@@ -156,6 +162,8 @@ if wx is not None:
             fg = colour("green_fg")
         elif tone == "teal":
             fg = colour("teal_fg")
+        elif tone == "indigo":
+            fg = colour("indigo_fg")
         elif tone == "bronze":
             fg = colour("bronze_fg")
         elif tone == "crimson":

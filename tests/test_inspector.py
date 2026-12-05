@@ -21,6 +21,8 @@ from plugins.coppr_kicad.api import (
 )
 from plugins.coppr_kicad.dialog import format_cost_summary, format_job_progress
 from plugins.coppr_kicad.inspector_model import (
+    build_agent_handoff_prompt,
+    canonical_override_target,
     compute_fit_scale,
     filter_verification_items,
     format_job_cost_or_cache,
@@ -472,9 +474,16 @@ class InspectorAndApiV12Tests(unittest.TestCase):
         self.assertEqual(escape_wx_label("Symbol & Footprint"), "Symbol && Footprint")
         self.assertEqual(semantic_tone_for_status("verified"), "green")
         self.assertEqual(semantic_tone_for_status("cached"), "teal")
+        self.assertEqual(semantic_tone_for_status("org_override"), "indigo")
+        self.assertEqual(semantic_tone_for_status("ORG OVERRIDE"), "indigo")
+        self.assertNotEqual(semantic_tone_for_status("org_override"), "green")
         self.assertEqual(semantic_tone_for_status("needs_review"), "bronze")
         self.assertEqual(semantic_tone_for_status("do_not_fab"), "crimson")
         self.assertIn("copper_accent", PALETTE)
+        self.assertIn("indigo_fg", PALETTE)
+        self.assertIn("indigo_bg", PALETTE)
+        self.assertIn("dark_indigo_bg", PALETTE)
+        self.assertIn("dark_indigo_fg", PALETTE)
 
         # Static AST audit: collect every wx.<ATTR> referenced across plugins/coppr_kicad/*.py
         pkg_dir = ROOT / "plugins" / "coppr_kicad"
@@ -495,6 +504,9 @@ class InspectorAndApiV12Tests(unittest.TestCase):
             "BG_STYLE_PAINT",
             "SP_LIVE_UPDATE",
             "IMAGE_QUALITY_HIGH",
+            "SpinCtrl",
+            "TheClipboard",
+            "TextDataObject",
         ):
             self.assertIn(expected, used_wx_attrs)
 
@@ -507,6 +519,102 @@ class InspectorAndApiV12Tests(unittest.TestCase):
         if real_wx is not None:
             missing = sorted(attr for attr in used_wx_attrs if not hasattr(real_wx, attr))
             self.assertEqual(missing, [], f"Missing wxPython symbols on wx {real_wx.__version__}: {missing}")
+
+    def test_org_override_provenance_stale_warning_and_agent_handoff_prompt(self) -> None:
+        live = _sample_live_snapshot()
+        live["job"]["cached_revision_id"] = 311
+
+        org_overrides_resp = {
+            "organization_id": "11111111-1111-4111-8111-111111111111",
+            "mpn": "TPS54331DR",
+            "count": 2,
+            "overrides": [
+                {
+                    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "mpn": "TPS54331DR",
+                    "target_kind": "spec",
+                    "target_key": "spec:electrical_characteristics:002",
+                    "override_value": {"min": 510, "typ": 570, "max": 630, "unit": "kHz"},
+                    "cited_page": 6,
+                    "datasheet_quote": "fSW | Switching frequency | 510 | 570 | 630 | kHz (TJ = 25 C)",
+                    "reason": "Verified against Table 6-5 footnote (1) on datasheet p. 6",
+                    "resolved_by_type": "agent",
+                    "resolved_by_label": "claude-code",
+                    "base_part_revision_id": 299,  # older than rev 311 -> stale!
+                },
+                {
+                    "id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                    "mpn": "TPS54331DR",
+                    "target_kind": "pin",
+                    "target_key": "2",
+                    "override_value": {"pin_name": "VIN", "electrical_type": "power_in"},
+                    "cited_page": 4,
+                    "datasheet_quote": "Pin 2 | VIN | Power | 3.5 V to 28 V input supply",
+                    "reason": "Confirmed VIN pin type on p. 4",
+                    "resolved_by_type": "user",
+                    "resolved_by_label": "alice@acme.test",
+                    "base_part_revision_id": 311,  # matches rev 311 -> fresh
+                },
+            ],
+        }
+
+        snap = normalize_inspector_snapshot(live, org_overrides=org_overrides_resp)
+        self.assertEqual(snap.org_override_count, 2)
+        self.assertEqual(snap.cloud_revision_id, 311)
+
+        # Switching frequency item gets ORG OVERRIDE display status while base verdict stays needs_review!
+        fsw_item = [it for it in snap.verification_items if it.item_id == "spec:electrical_characteristics:002"][0]
+        self.assertEqual(fsw_item.verdict, "needs_review")
+        self.assertEqual(fsw_item.effective_status, "org_override")
+        self.assertEqual(fsw_item.display_status, "ORG OVERRIDE")
+        self.assertIsNotNone(fsw_item.org_override)
+        assert fsw_item.org_override is not None
+        self.assertTrue(fsw_item.org_override.stale_against_cloud_revision)
+
+        # Matching spec row and pin row also carry org_override without mutating Coppr base status
+        fsw_spec = [s for s in snap.specs if s.item_id == "spec:electrical_characteristics:002"][0]
+        self.assertEqual(fsw_spec.status, "needs_review")
+        self.assertEqual(fsw_spec.effective_status, "org_override")
+        self.assertEqual(fsw_spec.display_status, "ORG OVERRIDE")
+
+        pin2 = [p for p in snap.pins if p.number == "2"][0]
+        self.assertEqual(pin2.status, "verified")
+        self.assertEqual(pin2.effective_status, "org_override")
+        self.assertIsNotNone(pin2.org_override)
+        assert pin2.org_override is not None
+        self.assertFalse(pin2.org_override.stale_against_cloud_revision)
+
+        # Filter modes keep ORG OVERRIDE distinct from Coppr VERIFIED and NEEDS REVIEW
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "org_override")), 2)
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "verified")), 1)
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "needs_review")), 0)
+        self.assertEqual(len(filter_verification_items(snap.verification_items, "all")), 3)
+
+        # format_verification_detail includes ORG OVERRIDE provenance, quote, resolver, and stale notice
+        detail = format_verification_detail(fsw_item)
+        self.assertIn("[ORG OVERRIDE]", detail)
+        self.assertIn("Coppr Cloud Base Status: NEEDS REVIEW", detail)
+        self.assertIn("Resolved By: agent (claude-code)", detail)
+        self.assertIn("Cited Datasheet Page: Page 6", detail)
+        self.assertIn("fSW | Switching frequency | 510 | 570 | 630 | kHz (TJ = 25 C)", detail)
+        self.assertIn("Verified against Table 6-5 footnote (1)", detail)
+        self.assertIn("STALE REVISION WARNING", detail)
+        self.assertIn("rev #299", detail)
+
+        # canonical_override_target + build_agent_handoff_prompt
+        self.assertEqual(canonical_override_target(fsw_item), ("spec", "spec:electrical_characteristics:002"))
+        prompt = build_agent_handoff_prompt(snap, fsw_item, pdf_path="/datasheets/tps54331.pdf")
+        self.assertIn("TPS54331DR", prompt)
+        self.assertIn("Texas Instruments", prompt)
+        self.assertIn("Target Kind: spec", prompt)
+        self.assertIn("Target Key: spec:electrical_characteristics:002", prompt)
+        self.assertIn("Page 6", prompt)
+        self.assertIn("/datasheets/tps54331.pdf", prompt)
+        self.assertIn("table.footnote", prompt)
+        self.assertIn("coppr_set_org_override", prompt)
+        self.assertIn(".kicad_sym", prompt)
+        self.assertIn(".kicad_mod", prompt)
+        self.assertIn("Do NOT attempt to mutate global Coppr Cloud", prompt)
 
 
 if __name__ == "__main__":
