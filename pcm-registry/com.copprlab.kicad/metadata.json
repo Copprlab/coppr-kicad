@@ -35,13 +35,22 @@
   ],
   "versions": [
     {
+      "version": "1.2.1",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "download_sha256": "d3b32bb3985da2f4bb9dd894889b617e71529b14327e35fd9f07e628b14a1213",
+      "download_size": 119096,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.1/coppr-kicad-1.2.1-pcm.zip",
+      "install_size": 464024
+    },
+    {
       "version": "1.2.0",
       "status": "stable",
       "kicad_version": "8.0",
-      "download_sha256": "630b43051bcc43d01c2986917b0c03f24167a911590e296059f15d76f34dded3",
-      "download_size": 119097,
+      "download_sha256": "3687f54e3661f1b5ba7f9522a4100bd8f7fc0cc91520b5793ddb09ab680f94d9",
+      "download_size": 87570,
       "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.0/coppr-kicad-1.2.0-pcm.zip",
-      "install_size": 464024
+      "install_size": 323686
     },
     {
       "version": "1.1.0",

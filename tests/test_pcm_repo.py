@@ -15,6 +15,7 @@ from pathlib import Path
 from scripts import build_pcm, build_pcm_repo
 
 ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_V120_SHA256 = "3687f54e3661f1b5ba7f9522a4100bd8f7fc0cc91520b5793ddb09ab680f94d9"
 EXPECTED_V110_SHA256 = "bb1c6812ce3eeb98d47797ea43cffcf197b6e327a88a07a9662281b67ba6e0b0"
 EXPECTED_V100_SHA256 = "3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb"
 UTC_TIME_RE = re.compile(r"^2\d\d\d-\d\d-\d\d \d\d:\d\d:\d\d$")
@@ -110,13 +111,21 @@ class BuildPcmRepoTests(unittest.TestCase):
             self.assertEqual(pkg["type"], "plugin")
 
             versions = {v["version"]: v for v in pkg["versions"]}
+            self.assertIn("1.2.1", versions)
             self.assertIn("1.2.0", versions)
             self.assertIn("1.1.0", versions)
             self.assertIn("1.0.0", versions)
             self.assertEqual(
+                versions["1.2.1"]["download_url"],
+                "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.1/coppr-kicad-1.2.1-pcm.zip",
+            )
+            self.assertEqual(versions["1.2.0"]["download_sha256"], EXPECTED_V120_SHA256)
+            self.assertEqual(
                 versions["1.2.0"]["download_url"],
                 "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.0/coppr-kicad-1.2.0-pcm.zip",
             )
+            self.assertEqual(versions["1.2.0"]["download_size"], 87570)
+            self.assertEqual(versions["1.2.0"]["install_size"], 323686)
             self.assertEqual(versions["1.1.0"]["download_sha256"], EXPECTED_V110_SHA256)
             self.assertEqual(
                 versions["1.1.0"]["download_url"],
@@ -150,8 +159,8 @@ class BuildPcmRepoTests(unittest.TestCase):
             build_pcm_repo.build_pcm_repo(repo_out)
             packages_doc = json.loads((repo_out / "packages.json").read_text(encoding="utf-8"))
             latest = packages_doc["packages"][0]["versions"][0]
-            self.assertEqual(pkg_stats["version"], "1.2.0")
-            self.assertEqual(latest["version"], "1.2.0")
+            self.assertEqual(pkg_stats["version"], "1.2.1")
+            self.assertEqual(latest["version"], "1.2.1")
             self.assertEqual(latest["download_sha256"], pkg_stats["download_sha256"])
             self.assertEqual(latest["download_size"], pkg_stats["download_size"])
             self.assertEqual(latest["install_size"], pkg_stats["install_size"])

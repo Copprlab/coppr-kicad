@@ -2,6 +2,29 @@
 
 All notable changes to **Coppr for KiCad** (`com.copprlab.kicad`) are documented in this file.
 
+## [1.2.1] - 2026-12-06
+
+### Added
+- **Pre-Review Save Guard, Active-Board Scoping, BOM Variant Disambiguation & Upload Transparency (`PreReviewConfirmDialog`):**
+  - Detects unsaved PCB edits via `pcb_bridge.is_board_modified()` and prompts with a **Save PCB & Run Review** action (`pcb_bridge.save_active_board()`), plus an always-visible calm schematic save reminder (`eeschema` `Ctrl+S`).
+  - Automatically discovers multi-board KiCad workspaces (`discover_project_boards()`) and competing adjacent BOM files (`discover_adjacent_boms()`, matching `copper-kicad-importer` classification 1:1 while excluding PnP/CPL CSVs).
+  - Scopes packaged reviews (`plan_review_package()` + `zip_kicad_project()`) strictly to the selected target `.kicad_pcb` (excluding sibling boards & sub-board folders while preserving hierarchical `.kicad_sch` sub-sheets) and selected BOM variant (or schematic/PCB `(dnp yes)` flags only).
+  - Shows exact target board, review mode, file count, total size, privacy notice, and a collapsible file list before uploading or running Local CLI (passing exact `target_pcb` to `copper review-kicad --input`).
+- **Live Side-by-Side KiCad Symbol & PCB Footprint Visual Previews in `DatasheetInspectorDialog`:**
+  - Added headless 2D CAD projection engine (`cad_preview.py`) and crisp `wx.AutoBufferedPaintDC` preview canvases in **Package & Footprint** (Symbol + PCB Footprint side-by-side right beside the highlighted datasheet drawing) and **Pinout**.
+  - Renders IEEE/KiCad 2.54 mm symbols matching `kicad_sym.py` and footprint land patterns with copper pads, thermal pads + segmented paste apertures, through-hole drills, `F.Fab` / silkscreen outlines, Pin-1 dot, dashed courtyard, calibrated `mm` scale bar, and strict no-fabrication guard.
+- **Org-Scoped Part Overrides & AI Agent Handoff in `DatasheetInspectorDialog`:**
+  - Resolve or revert `needs_review` verification items with cited datasheet page, verbatim quote, and engineering rationale stored strictly in your private organization overlay (`org.part_overrides`), with stale cloud-revision badges.
+  - Added one-click **Copy for AI Agent** structured verification handoff prompt.
+
+## [1.2.0] - 2026-12-05
+
+### Added
+- **Coppr Editorial UI Polish & Optional Split-Pane Datasheet & Verification Inspector:**
+  - Added `DatasheetInspectorDialog` with dark-slate PDF page viewer, copper bounding-box citation highlights, Specs/Pinout/Verification/Package/Orderables tabs, **Re-verify Unverified**, **Open in Playground** deep link, and `$0.00` cached hit display.
+- **Hosted KiCad PCM v1 Custom Repository Generator (`scripts/build_pcm_repo.py`):**
+  - Deterministic generator producing `repository.json`, `packages.json`, and `resources.zip` for `https://copprlab.com/kicad/repository.json`.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

@@ -17,6 +17,7 @@
    - Import finished exports (`GET /v1/jobs/{id}/export`) directly into `<project>/coppr.kicad_sym`, `<project>/coppr.pretty/`, and `<project>/coppr_parts/<mpn>/`, and place imported footprints onto the open board in `pcbnew`.
 
 3. **Pre-Fab Triage & Cloud PCB Review**
+   - **Pre-Review Confirmation Dialog:** Detects unsaved PCB changes (`Save PCB & Run Review`), reminds you to save `eeschema`, disambiguates multi-board repositories and competing BOM CSV variants (or schematic/PCB DNP flags only), and previews the exact file list and total size before uploading or running locally.
    - Choose between three review modes directly inside Tab 3:
      - **Coppr Cloud (Full)** *(default when an API key is configured — zero local CLI required!)*: safely packages your KiCad project (strictly excluding `.git`, backups, caches, and `.env`/credentials), runs full Coppr PCB Review on `https://api.copprlab.com` (`POST /v1/reviews`), streams live progress, and generates a private hosted Coppr Page report.
      - **Coppr Cloud (Fast Deterministic)**: fast deterministic cloud review without LLM synthesis (`mode="deterministic"`).
