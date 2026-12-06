@@ -43,9 +43,12 @@ from .triage import (
     VERDICT_LABELS,
     TriageFinding,
     TriageReport,
+    discover_adjacent_boms,
     discover_copper_cli,
+    discover_project_boards,
     load_triage_file,
     parse_pcb_review_api_result_json,
+    plan_review_package,
     run_prefab_triage,
     zip_kicad_project,
 )
@@ -151,6 +154,24 @@ REVIEW_MODE_CHOICES = [
     "Coppr Cloud (Fast Deterministic)",
     "Local CLI (Offline)",
 ]
+
+
+def format_bytes_human(num_bytes: int) -> str:
+    """Format byte counts cleanly for review package summaries (e.g. '1.8 MB')."""
+    n = max(0, int(num_bytes or 0))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024.0:.1f} KB"
+    return f"{n / (1024.0 * 1024.0):.1f} MB"
+
+
+def review_mode_display_label(mode: str) -> str:
+    if mode == "cloud_full":
+        return REVIEW_MODE_CHOICES[0]
+    if mode == "cloud_deterministic":
+        return REVIEW_MODE_CHOICES[1]
+    return REVIEW_MODE_CHOICES[2]
 
 
 def format_review_progress(review: Dict[str, Any]) -> tuple[int, str]:
@@ -433,6 +454,375 @@ if wx is not None:
                 return
             self._closed = True
             self.EndModal(wx.ID_OK)
+
+
+    class PreReviewConfirmDialog(wx.Dialog):
+        """Pre-review save guard, active-board / BOM variant disambiguator & upload summary."""
+
+        _NO_BOM_LABEL = "Use schematic/PCB DNP flags only (no BOM CSV)"
+
+        def __init__(
+            self,
+            parent: Optional[wx.Window],
+            *,
+            project_dir: Path,
+            boards: List[Dict[str, Any]],
+            active_board_path: Optional[Path] = None,
+            board_is_dirty: bool = False,
+            review_mode: str = "cloud_full",
+        ) -> None:
+            super().__init__(
+                parent,
+                title=f"{PLUGIN_NAME} — Confirm PCB Design Review",
+                style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
+                size=(720, 460),
+            )
+            self.SetMinSize((660, 340))
+            self._project_dir = Path(project_dir).resolve()
+            self._boards = list(boards)
+            self._active_board_path = active_board_path.resolve() if active_board_path is not None else None
+            self._board_is_dirty = bool(board_is_dirty)
+            self._review_mode = review_mode
+            self._is_cloud = review_mode in ("cloud_full", "cloud_deterministic")
+            self._files_expanded = False
+            self._bom_candidates: List[Path] = []
+            self._plan: Optional[Dict[str, Any]] = None
+            self._plan_error: str = ""
+
+            self._panel = wx.Panel(self)
+            self._panel.SetBackgroundColour(colour("canvas_bg"))
+            self._root = wx.BoxSizer(wx.VERTICAL)
+
+            # 1. Editorial charcoal header strip
+            hdr, _hdr_bar, _hdr_right = build_brand_header(
+                self._panel,
+                title="Confirm PCB Review",
+                subtitle=f"{self._project_dir.name}  ·  {review_mode_display_label(self._review_mode)}",
+                version_tag="CLOUD REVIEW" if self._is_cloud else "LOCAL CLI",
+                icon_size=26,
+            )
+            self._root.Add(hdr, 0, wx.EXPAND)
+
+            # 2. Conditional Unsaved PCB Warning Banner
+            self._dirty_banner = wx.Panel(self._panel)
+            self._dirty_banner.SetBackgroundColour(colour("bronze_bg"))
+            db_row = wx.BoxSizer(wx.HORIZONTAL)
+            db_accent = wx.Panel(self._dirty_banner, size=(4, -1))
+            db_accent.SetBackgroundColour(colour("copper_accent"))
+            db_row.Add(db_accent, 0, wx.EXPAND | wx.RIGHT, 10)
+            db_stack = wx.BoxSizer(wx.VERTICAL)
+            db_title = wx.StaticText(
+                self._dirty_banner,
+                label="Unsaved PCB changes detected — Coppr reviews the saved files on disk.",
+            )
+            db_title.SetFont(make_font(db_title.GetFont(), bold=True))
+            db_title.SetForegroundColour(colour("bronze_fg"))
+            db_title.Wrap(640)
+            db_sub = wx.StaticText(
+                self._dirty_banner,
+                label=escape_wx_label("Click 'Save PCB & Run Review' below to save the open board before running."),
+            )
+            db_sub.SetFont(make_font(db_sub.GetFont(), delta=-1))
+            db_sub.SetForegroundColour(colour("ink"))
+            db_stack.Add(db_title, 0, wx.TOP, 8)
+            db_stack.Add(db_sub, 0, wx.TOP | wx.BOTTOM, 4)
+            db_row.Add(db_stack, 1, wx.EXPAND | wx.RIGHT, 10)
+            self._dirty_banner.SetSizer(db_row)
+            self._root.Add(self._dirty_banner, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 12)
+
+            # 3. Always-visible calm Schematic Save Reminder
+            sch_bar = wx.Panel(self._panel)
+            sch_bar.SetBackgroundColour(colour("card_alt"))
+            sch_row = wx.BoxSizer(wx.HORIZONTAL)
+            sch_lbl = wx.StaticText(
+                sch_bar,
+                label="Make sure Schematic Editor (eeschema) is also saved (Ctrl+S) so schematic and PCB match on disk.",
+            )
+            sch_lbl.SetFont(make_font(sch_lbl.GetFont(), delta=-1))
+            sch_lbl.SetForegroundColour(colour("muted"))
+            sch_lbl.Wrap(660)
+            sch_row.Add(sch_lbl, 1, wx.ALL, 8)
+            sch_bar.SetSizer(sch_row)
+            self._root.Add(sch_bar, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+
+            # 4. Main White Review Scope & Upload Summary Card
+            card = wx.Panel(self._panel)
+            card.SetBackgroundColour(colour("card_bg"))
+            card_sizer = wx.BoxSizer(wx.VERTICAL)
+
+            # Conditional Board Selector (shown only if >1 .kicad_pcb discovered)
+            self._board_row_panel = wx.Panel(card)
+            self._board_row_panel.SetBackgroundColour(colour("card_bg"))
+            br_sizer = wx.BoxSizer(wx.HORIZONTAL)
+            br_lbl = wx.StaticText(self._board_row_panel, label="Target Board:")
+            br_lbl.SetFont(make_font(br_lbl.GetFont(), bold=True))
+            br_lbl.SetForegroundColour(colour("ink"))
+            br_lbl.SetMinSize((116, -1))
+            board_choices = [
+                f"{b['rel_path']} (active)" if b.get("is_active") else str(b["rel_path"])
+                for b in self._boards
+            ]
+            self._board_choice = wx.Choice(self._board_row_panel, choices=board_choices)
+            if board_choices:
+                self._board_choice.SetSelection(0)
+            self._board_choice.Bind(wx.EVT_CHOICE, self._on_board_changed)
+            br_sizer.Add(br_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            br_sizer.Add(self._board_choice, 1, wx.EXPAND)
+            self._board_row_panel.SetSizer(br_sizer)
+            card_sizer.Add(self._board_row_panel, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 12)
+            self._board_row_panel.Show(len(self._boards) > 1)
+
+            # Conditional BOM / Variant Selector (shown only if >1 adjacent BOMs for selected board)
+            self._bom_row_panel = wx.Panel(card)
+            self._bom_row_panel.SetBackgroundColour(colour("card_bg"))
+            bm_sizer = wx.BoxSizer(wx.HORIZONTAL)
+            bm_lbl = wx.StaticText(self._bom_row_panel, label="BOM / Variant:")
+            bm_lbl.SetFont(make_font(bm_lbl.GetFont(), bold=True))
+            bm_lbl.SetForegroundColour(colour("ink"))
+            bm_lbl.SetMinSize((116, -1))
+            self._bom_choice = wx.Choice(self._bom_row_panel, choices=[])
+            self._bom_choice.Bind(wx.EVT_CHOICE, lambda _e: self._refresh_plan())
+            bm_sizer.Add(bm_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            bm_sizer.Add(self._bom_choice, 1, wx.EXPAND)
+            self._bom_row_panel.SetSizer(bm_sizer)
+            card_sizer.Add(self._bom_row_panel, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            self._bom_row_panel.Hide()
+
+            # Summary Key-Value Grid
+            grid = wx.FlexGridSizer(cols=2, vgap=7, hgap=12)
+            grid.AddGrowableCol(1, 1)
+
+            def _k_lbl(text: str) -> wx.StaticText:
+                st = wx.StaticText(card, label=escape_wx_label(text))
+                st.SetForegroundColour(colour("muted"))
+                st.SetFont(make_font(st.GetFont(), delta=-1, bold=True))
+                st.SetMinSize((112, -1))
+                return st
+
+            grid.Add(_k_lbl("Board Scope"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._sum_board_lbl = wx.StaticText(card, label="-")
+            self._sum_board_lbl.SetFont(make_font(self._sum_board_lbl.GetFont(), bold=True, mono=True, delta=-1))
+            self._sum_board_lbl.SetForegroundColour(colour("ink"))
+            grid.Add(self._sum_board_lbl, 1, wx.EXPAND)
+
+            grid.Add(_k_lbl("Review Mode"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._sum_mode_lbl = wx.StaticText(card, label=escape_wx_label(review_mode_display_label(self._review_mode)))
+            self._sum_mode_lbl.SetForegroundColour(colour("ink"))
+            grid.Add(self._sum_mode_lbl, 1, wx.EXPAND)
+
+            grid.Add(_k_lbl("Package Size"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._sum_size_lbl = wx.StaticText(card, label="-")
+            self._sum_size_lbl.SetFont(make_font(self._sum_size_lbl.GetFont(), bold=True, mono=True, delta=-1))
+            self._sum_size_lbl.SetForegroundColour(colour("ink"))
+            grid.Add(self._sum_size_lbl, 1, wx.EXPAND)
+
+            grid.Add(_k_lbl("BOM Source"), 0, wx.ALIGN_CENTER_VERTICAL)
+            self._sum_bom_lbl = wx.StaticText(card, label="-")
+            self._sum_bom_lbl.SetForegroundColour(colour("ink"))
+            grid.Add(self._sum_bom_lbl, 1, wx.EXPAND)
+
+            card_sizer.Add(grid, 0, wx.EXPAND | wx.ALL, 12)
+
+            # Privacy assurance line (Cloud modes)
+            if self._is_cloud:
+                priv_lbl = wx.StaticText(
+                    card,
+                    label="Private review; .git, backups, binaries, and .env/secrets are excluded.",
+                )
+                priv_lbl.SetFont(make_font(priv_lbl.GetFont(), delta=-1))
+                priv_lbl.SetForegroundColour(colour("green_fg"))
+                card_sizer.Add(priv_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            # Collapsible file list toggle + read-only monospace list
+            self._toggle_files_btn = wx.Button(card, label="Show files to upload (0)")
+            self._toggle_files_btn.SetFont(make_font(self._toggle_files_btn.GetFont(), delta=-1))
+            self._toggle_files_btn.Bind(wx.EVT_BUTTON, self._on_toggle_files)
+            card_sizer.Add(self._toggle_files_btn, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+
+            self._files_txt = wx.TextCtrl(
+                card,
+                style=wx.TE_MULTILINE | wx.TE_READONLY,
+                size=(-1, 132),
+            )
+            style_readonly_drawer(self._files_txt, mono=True)
+            self._files_txt.Hide()
+            card_sizer.Add(self._files_txt, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+            card.SetSizer(card_sizer)
+            self._card = card
+            self._root.Add(card, 1, wx.EXPAND | wx.ALL, 12)
+
+            # 5. Footer action buttons
+            btn_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._err_lbl = wx.StaticText(self._panel, label="")
+            self._err_lbl.SetForegroundColour(colour("crimson_fg"))
+            cancel_btn = wx.Button(self._panel, wx.ID_CANCEL, label="Cancel")
+            self._confirm_btn = style_primary_button(wx.Button(self._panel, wx.ID_OK, label="Upload && Run Review"))
+            self._confirm_btn.Bind(wx.EVT_BUTTON, self._on_confirm)
+            btn_row.Add(self._err_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 10)
+            btn_row.Add(cancel_btn, 0, wx.RIGHT, 8)
+            btn_row.Add(self._confirm_btn, 0)
+            self._root.Add(btn_row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 12)
+
+            self._panel.SetSizer(self._root)
+            dlg_sizer = wx.BoxSizer(wx.VERTICAL)
+            dlg_sizer.Add(self._panel, 1, wx.EXPAND)
+            self.SetSizer(dlg_sizer)
+            self._sync_bom_choices_for_selected_board()
+            self._refresh_plan()
+            self.CentreOnParent()
+
+        def _selected_board_entry(self) -> Dict[str, Any]:
+            idx = self._board_choice.GetSelection()
+            if idx < 0 or idx >= len(self._boards):
+                idx = 0
+            return self._boards[idx]
+
+        def _needs_pcb_save(self) -> bool:
+            if not self._board_is_dirty or self._active_board_path is None:
+                return False
+            sel_path = self._selected_board_entry()["path"]
+            return Path(sel_path).resolve() == self._active_board_path
+
+        def _selected_bom_options(self) -> tuple[Optional[Path], bool]:
+            if len(self._bom_candidates) <= 1:
+                return (self._bom_candidates[0] if len(self._bom_candidates) == 1 else None), True
+            idx = self._bom_choice.GetSelection()
+            if 0 <= idx < len(self._bom_candidates):
+                return self._bom_candidates[idx], True
+            return None, False
+
+        def _sync_bom_choices_for_selected_board(self) -> None:
+            board_path = self._selected_board_entry()["path"]
+            self._bom_candidates = discover_adjacent_boms(board_path)
+            if len(self._bom_candidates) > 1:
+                choices = [p.name for p in self._bom_candidates] + [self._NO_BOM_LABEL]
+                self._bom_choice.SetItems(choices)
+                self._bom_choice.SetSelection(0)
+                self._bom_row_panel.Show()
+            else:
+                self._bom_choice.SetItems([])
+                self._bom_row_panel.Hide()
+
+        def _on_board_changed(self, _event: Any) -> None:
+            self._sync_bom_choices_for_selected_board()
+            self._refresh_plan()
+
+        def _on_toggle_files(self, _event: Any) -> None:
+            self.set_files_expanded(not self._files_expanded)
+
+        def set_files_expanded(self, expanded: bool) -> None:
+            self._files_expanded = bool(expanded)
+            self._files_txt.Show(self._files_expanded)
+            self._update_toggle_label()
+            self._relayout_dialog()
+
+        def _update_toggle_label(self) -> None:
+            count = self._plan["file_count"] if self._plan else 0
+            prefix = "Hide" if self._files_expanded else "Show"
+            verb = "files to upload" if self._is_cloud else "files in review scope"
+            arrow = "v" if self._files_expanded else ">"
+            self._toggle_files_btn.SetLabel(escape_wx_label(f"{arrow} {prefix} {verb} ({count})"))
+
+        def _relayout_dialog(self) -> None:
+            self._card.Layout()
+            self._panel.Layout()
+            best = self._panel.GetBestSize()
+            cur_w, _cur_h = self.GetClientSize()
+            target_w = max(720, cur_w, best.GetWidth() + 8)
+            target_h = max(320, min(720, best.GetHeight() + 6))
+            self.SetClientSize((target_w, target_h))
+            self.Layout()
+            self.Refresh()
+
+        def _refresh_plan(self) -> None:
+            board_entry = self._selected_board_entry()
+            target_pcb: Path = board_entry["path"]
+            selected_bom, include_boms = self._selected_bom_options()
+
+            needs_save = self._needs_pcb_save()
+            self._dirty_banner.Show(needs_save)
+
+            try:
+                plan = plan_review_package(
+                    self._project_dir,
+                    target_pcb=target_pcb,
+                    selected_bom=selected_bom,
+                    include_boms=include_boms,
+                )
+                self._plan = plan
+                self._plan_error = ""
+            except Exception as exc:  # noqa: BLE001
+                self._plan = None
+                self._plan_error = str(exc)
+
+            if self._plan is not None:
+                p = self._plan
+                active_tag = " (active)" if board_entry.get("is_active") else ""
+                excl_boards = len(p["other_boards"])
+                board_note = f"  ·  {excl_boards} sibling board(s) excluded" if excl_boards else ""
+                self._sum_board_lbl.SetLabel(escape_wx_label(f"{p['board_rel']}{active_tag}{board_note}"))
+
+                size_str = format_bytes_human(p["uncompressed_bytes"])
+                excl_n = len(p["skipped_excluded"])
+                excl_note = f"  ({excl_n} excluded)" if excl_n else ""
+                self._sum_size_lbl.SetLabel(escape_wx_label(f"{p['file_count']} files · {size_str}{excl_note}"))
+
+                if not include_boms:
+                    bom_txt = "Schematic / PCB (dnp yes) flags only (BOM CSV excluded)"
+                elif selected_bom is not None:
+                    bom_txt = selected_bom.name
+                else:
+                    bom_txt = "None adjacent (using schematic / PCB fields)"
+                self._sum_bom_lbl.SetLabel(escape_wx_label(bom_txt))
+
+                max_rel = min(46, max((len(rel) for _, rel, _ in p["selected_entries"]), default=20))
+                file_lines = [
+                    f"{rel:<{max_rel}}  {format_bytes_human(sz):>9}"
+                    for _, rel, sz in p["selected_entries"]
+                ]
+                self._files_txt.SetValue("\n".join(file_lines))
+                self._err_lbl.SetLabel("")
+                self._confirm_btn.Enable(True)
+            else:
+                self._sum_board_lbl.SetLabel(escape_wx_label(str(board_entry.get("rel_path") or target_pcb.name)))
+                self._sum_size_lbl.SetLabel("Unavailable")
+                self._sum_bom_lbl.SetLabel("-")
+                self._files_txt.SetValue(self._plan_error)
+                self._err_lbl.SetLabel(escape_wx_label(self._plan_error))
+                self._confirm_btn.Enable(False)
+
+            if needs_save:
+                self._confirm_btn.SetLabel("Save PCB && Run Review")
+            elif self._is_cloud:
+                self._confirm_btn.SetLabel("Upload && Run Review")
+            else:
+                self._confirm_btn.SetLabel("Run Local Review")
+
+            self._update_toggle_label()
+            self._relayout_dialog()
+
+        def _on_confirm(self, _event: Any) -> None:
+            if self._plan is None:
+                wx.MessageBox(
+                    self._plan_error or "Could not build review package plan.",
+                    "Cannot Run Review",
+                    wx.OK | wx.ICON_ERROR,
+                    parent=self,
+                )
+                return
+            self.EndModal(wx.ID_OK)
+
+        def get_selection(self) -> Dict[str, Any]:
+            board_entry = self._selected_board_entry()
+            selected_bom, include_boms = self._selected_bom_options()
+            return {
+                "target_pcb": board_entry["path"],
+                "selected_bom": selected_bom,
+                "include_boms": include_boms,
+                "save_board_first": self._needs_pcb_save(),
+                "plan": self._plan,
+            }
 
 
     class CopprDialog(wx.Dialog):
@@ -1658,16 +2048,68 @@ if wx is not None:
             if proj_dir is None:
                 return
             mode = self._selected_review_mode()
+            if mode in ("cloud_full", "cloud_deterministic") and not self._config.api_key:
+                wx.MessageBox(
+                    f"Configure a Coppr API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
+                    PLUGIN_NAME,
+                    wx.OK | wx.ICON_INFORMATION,
+                    parent=self,
+                )
+                return
+
+            active_board_path = pcb_bridge.get_active_board_path(self._board)
+            board_dirty = pcb_bridge.is_board_modified(self._board)
+            boards = discover_project_boards(proj_dir, active_board=active_board_path)
+            if not boards:
+                wx.MessageBox(
+                    f"No .kicad_pcb file found in {proj_dir}. Open a KiCad PCB project before running a review.",
+                    PLUGIN_NAME,
+                    wx.OK | wx.ICON_WARNING,
+                    parent=self,
+                )
+                return
+
+            with PreReviewConfirmDialog(
+                self,
+                project_dir=proj_dir,
+                boards=boards,
+                active_board_path=active_board_path,
+                board_is_dirty=board_dirty,
+                review_mode=mode,
+            ) as confirm_dlg:
+                if confirm_dlg.ShowModal() != wx.ID_OK:
+                    return
+                selection = confirm_dlg.get_selection()
+
+            if selection["save_board_first"]:
+                ok, detail = pcb_bridge.save_active_board(self._board)
+                if not ok:
+                    wx.MessageBox(
+                        f"Review cancelled because the open board could not be saved:\n\n{detail}",
+                        "Could Not Save PCB",
+                        wx.OK | wx.ICON_ERROR,
+                        parent=self,
+                    )
+                    return
+                self._set_status(f"Saved active PCB ({Path(detail).name}). Starting review...")
+
+            target_pcb: Path = selection["target_pcb"]
+            selected_bom: Optional[Path] = selection["selected_bom"]
+            include_boms: bool = bool(selection["include_boms"])
+
             if mode in ("cloud_full", "cloud_deterministic"):
                 self._start_cloud_review(
                     proj_dir,
                     api_mode="full" if mode == "cloud_full" else "deterministic",
+                    target_pcb=target_pcb,
+                    selected_bom=selected_bom,
+                    include_boms=include_boms,
                 )
                 return
 
             self._run_triage_btn.Disable()
             self._review_gauge.SetValue(0)
-            self._set_status(f"Running local Coppr CLI Pre-Fab Triage on {proj_dir.name}...")
+            self._set_status(f"Running local Coppr CLI Pre-Fab Triage on {target_pcb.name}...")
 
             cli_cfg = self._config.copper_cli_path
 
@@ -1693,12 +2135,20 @@ if wx is not None:
 
             self._run_async(
                 "prefab-triage",
-                lambda: run_prefab_triage(proj_dir, configured_cli=cli_cfg),
+                lambda: run_prefab_triage(proj_dir, configured_cli=cli_cfg, target_pcb=target_pcb),
                 on_ok,
                 on_err,
             )
 
-        def _start_cloud_review(self, proj_dir: Path, *, api_mode: str) -> None:
+        def _start_cloud_review(
+            self,
+            proj_dir: Path,
+            *,
+            api_mode: str,
+            target_pcb: Optional[Path] = None,
+            selected_bom: Optional[Path] = None,
+            include_boms: bool = True,
+        ) -> None:
             if not self._config.api_key:
                 wx.MessageBox(
                     f"Configure a Coppr API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
@@ -1714,14 +2164,20 @@ if wx is not None:
             self._run_triage_btn.Disable()
             self._open_hosted_btn.Disable()
             self._review_gauge.SetValue(5)
+            board_label = target_pcb.name if target_pcb is not None else proj_dir.name
             self._cli_status_lbl.SetForegroundColour(colour("bronze_fg"))
             self._cli_status_lbl.SetLabel(
-                escape_wx_label(f"Packaging {proj_dir.name} and uploading to Coppr Cloud...")
+                escape_wx_label(f"Packaging {board_label} and uploading to Coppr Cloud...")
             )
-            self._set_status(f"Uploading {proj_dir.name} for Coppr Cloud Review ({api_mode})...")
+            self._set_status(f"Uploading {board_label} for Coppr Cloud Review ({api_mode})...")
 
             def task() -> Dict[str, Any]:
-                zip_path, zip_summary = zip_kicad_project(proj_dir)
+                zip_path, zip_summary = zip_kicad_project(
+                    proj_dir,
+                    target_pcb=target_pcb,
+                    selected_bom=selected_bom,
+                    include_boms=include_boms,
+                )
                 try:
                     accepted = self._api_client().submit_review(
                         zip_path,
@@ -1862,3 +2318,7 @@ if wx is not None:
                     else:
                         self._refresh_cli_status()
                     self._set_status("Settings saved.")
+else:  # pragma: no cover - exercised outside KiCad
+    SettingsDialog = None  # type: ignore[assignment]
+    PreReviewConfirmDialog = None  # type: ignore[assignment]
+    CopprMainDialog = None  # type: ignore[assignment]

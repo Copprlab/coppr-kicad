@@ -10,6 +10,7 @@ Also provides pure-stdlib `zip_kicad_project()` for safe Cloud PCB Review upload
 """
 from __future__ import annotations
 
+import csv
 import dataclasses
 import json
 import os
@@ -19,7 +20,7 @@ import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .version import MAX_REVIEW_FILE_BYTES, MAX_REVIEW_ZIP_BYTES, WEBSITE_URL
 
@@ -111,6 +112,24 @@ _SECRET_FILE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Exact 1:1 parity with copper-kicad-importer's board_review_intake.rs / evidence.rs
+_BOM_NAME_TOKENS = frozenset({"bom"})
+_CPL_NAME_TOKENS = frozenset({"cpl", "pos", "position", "positions", "centroid", "pnp"})
+_CSV_REF_HEADERS = frozenset({
+    "reference", "references", "designator", "designators", "ref", "refdes", "referencedesignator",
+})
+_CSV_POS_X_HEADERS = frozenset({"midx", "posx", "x", "xmm", "midxmm", "posxmm"})
+_CSV_POS_Y_HEADERS = frozenset({"midy", "posy", "y", "ymm", "midymm", "posymm"})
+_CSV_BOM_VALUE_HEADERS = frozenset({
+    "value", "comment", "mpn", "partnumber", "lcscpart",
+    "manufacturerpartnumber", "mfrpartnumber", "partno", "lcsc", "lcscpartnumber",
+})
+_SHEETFILE_RE = re.compile(
+    r'\(\s*property\s+"Sheet\s*file"\s+"([^"]+)"',
+    re.IGNORECASE,
+)
+_BOARD_BOUND_EXTS = frozenset({".kicad_pro", ".kicad_dru", ".kicad_wks", ".net"})
+
 
 @dataclasses.dataclass
 class TriageFinding:
@@ -196,53 +215,308 @@ def _file_priority(path: Path) -> Tuple[int, int, str]:
         return (1, 99, low_name)
 
 
-def zip_kicad_project(
+def _normalize_csv_header(raw: str) -> str:
+    return "".join(ch.lower() for ch in str(raw or "") if ch.isascii() and ch.isalnum())
+
+
+def _filename_tokens(path: Path) -> Set[str]:
+    return {tok for tok in re.split(r"[_\-. ]+", path.stem.lower()) if tok}
+
+
+def _classify_tabular_file(path: Path) -> Optional[str]:
+    """Classify an adjacent CSV/TSV/BOM file as 'bom', 'cpl', or None.
+
+    Mirrors `copper-kicad-importer/src/board_review_intake.rs` and `evidence.rs::classify_csv`
+    1:1 so Coppr's plugin disambiguates the exact same files the Rust importer sees.
+    """
+    suffix = path.suffix.lower()
+    if suffix not in (".csv", ".tsv", ".bom"):
+        return None
+    tokens = _filename_tokens(path)
+    if tokens & _CPL_NAME_TOKENS:
+        return "cpl"
+    if suffix == ".bom" or (tokens & _BOM_NAME_TOKENS):
+        return "bom"
+
+    # Header inspection fallback (matches evidence.rs::classify_csv)
+    delimiter = "\t" if suffix == ".tsv" else ","
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            header_row = next(reader, None)
+    except OSError:
+        return None
+    if not header_row:
+        return None
+    cols = {_normalize_csv_header(col) for col in header_row if str(col or "").strip()}
+    if not (cols & _CSV_REF_HEADERS):
+        return None
+    if (cols & _CSV_POS_X_HEADERS) and (cols & _CSV_POS_Y_HEADERS):
+        return "cpl"
+    if cols & _CSV_BOM_VALUE_HEADERS:
+        return "bom"
+    return None
+
+
+def _bom_match_score(path: Path, board_stem: str) -> Tuple[int, str]:
+    """Ranking score mirroring `board_review_intake.rs::choose`."""
+    cand = path.stem.lower()
+    stem_low = board_stem.lower()
+    if cand == stem_low:
+        rank = 0
+    elif any(cand.startswith(f"{stem_low}{sep}") for sep in ("_", "-", ".")):
+        rank = 1
+    elif cand == "bom":
+        rank = 2
+    else:
+        rank = 3
+    return (rank, path.name.lower())
+
+
+def discover_project_boards(
     project_dir: Path,
     *,
-    out_zip: Optional[Path] = None,
+    active_board: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Discover all `.kicad_pcb` files in `project_dir`, active board first."""
+    proj = Path(project_dir).resolve()
+    if not proj.is_dir():
+        return []
+    active_res: Optional[Path] = None
+    if active_board is not None:
+        try:
+            active_res = Path(active_board).resolve()
+        except OSError:
+            active_res = Path(active_board)
+
+    boards: List[Dict[str, Any]] = []
+    for root, dirs, files in os.walk(proj, followlinks=False):
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not (Path(root) / d).is_symlink() and not _is_excluded_dir(d)
+        ]
+        for fname in sorted(files):
+            if not fname.lower().endswith(".kicad_pcb"):
+                continue
+            full_f = Path(root) / fname
+            if full_f.is_symlink() or _is_excluded_file(fname):
+                continue
+            resolved = full_f.resolve()
+            rel_posix = full_f.relative_to(proj).as_posix()
+            dir_rel = full_f.parent.relative_to(proj).as_posix()
+            boards.append({
+                "path": resolved,
+                "rel_path": rel_posix,
+                "name": full_f.name,
+                "stem": full_f.stem,
+                "dir_rel": "" if dir_rel == "." else dir_rel,
+                "is_active": bool(active_res is not None and resolved == active_res),
+            })
+
+    boards.sort(key=lambda b: (0 if b["is_active"] else 1, b["rel_path"].count("/"), b["rel_path"].lower()))
+    return boards
+
+
+def discover_adjacent_boms(board_path: Path) -> List[Path]:
+    """Find candidate BOM files adjacent to `board_path` (excluding PnP/CPL CSVs)."""
+    pcb = Path(board_path).resolve()
+    parent = pcb.parent
+    if not parent.is_dir():
+        return []
+    boms: List[Path] = []
+    try:
+        entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+        except OSError:
+            continue
+        if _is_excluded_file(entry.name):
+            continue
+        if _classify_tabular_file(entry) == "bom":
+            boms.append(entry.resolve())
+    boms.sort(key=lambda p: _bom_match_score(p, pcb.stem))
+    return boms
+
+
+def _referenced_schematic_sheets(root_sch: Path) -> Set[Path]:
+    """Recursively collect hierarchical `.kicad_sch` sheets referenced by `root_sch`."""
+    visited: Set[Path] = set()
+    stack: List[Path] = []
+    if root_sch.is_file():
+        stack.append(root_sch.resolve())
+    while stack:
+        cur = stack.pop()
+        if cur in visited or not cur.is_file():
+            continue
+        visited.add(cur)
+        try:
+            text = cur.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in _SHEETFILE_RE.finditer(text):
+            ref_name = match.group(1).strip()
+            if not ref_name:
+                continue
+            cand = (cur.parent / ref_name).resolve()
+            if cand.is_file() and cand not in visited:
+                stack.append(cand)
+    return visited
+
+
+def _find_subboard_dirs(scope_root: Path, target_pcb: Path) -> Set[Path]:
+    """Find subdirectories under `scope_root` that contain their own `.kicad_pcb`."""
+    subboard_dirs: Set[Path] = set()
+    for root, dirs, files in os.walk(scope_root, followlinks=False):
+        root_p = Path(root).resolve()
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if not (root_p / d).is_symlink() and not _is_excluded_dir(d)
+        ]
+        if root_p == scope_root:
+            continue
+        has_other_pcb = any(
+            f.lower().endswith(".kicad_pcb")
+            and not _is_excluded_file(f)
+            and not (root_p / f).is_symlink()
+            and (root_p / f).resolve() != target_pcb
+            for f in files
+        )
+        if has_other_pcb:
+            subboard_dirs.add(root_p)
+            dirs[:] = []  # Don't descend further inside another board's directory
+    return subboard_dirs
+
+
+def plan_review_package(
+    project_dir: Path,
+    *,
+    target_pcb: Optional[Path] = None,
+    selected_bom: Optional[Path] = None,
+    include_boms: bool = True,
     max_file_bytes: int = MAX_REVIEW_FILE_BYTES,
     max_total_bytes: int = 44 * 1024 * 1024,
     max_files: int = 480,
-) -> Tuple[Path, Dict[str, Any]]:
-    """Safely package a KiCad project directory into a `.zip` for Coppr Cloud Review.
+) -> Dict[str, Any]:
+    """Compute the exact active-board-scoped review package plan without writing a zip.
 
-    Includes KiCad design, library, netlist, BOM, and documentation files while
-    strictly excluding VCS dirs (`.git`), KiCad backups (`*-backups`), caches
-    (`fp-info-cache`), symlinks, secrets (`.env`, keys, tokens, credentials),
-    and files larger than `max_file_bytes` (default 25 MB), capping total
-    uncompressed payload below 45 MB (and <= 480 files).
-
-    Returns `(zip_path, summary_dict)`. Raises `ValueError` if no `.kicad_pcb`
-    file is found.
+    Guarantees 1:1 parity with `zip_kicad_project()` so the Pre-Review Confirmation
+    Dialog displays the exact file list, count, and size that will be uploaded.
     """
     proj = Path(project_dir).resolve()
     if not proj.is_dir():
         raise ValueError(f"KiCad project directory does not exist: {proj}")
+
+    all_boards = discover_project_boards(proj, active_board=target_pcb)
+
+    resolved_target: Optional[Path] = None
+    if target_pcb is not None:
+        cand = Path(target_pcb).resolve()
+        if not cand.is_file() or not cand.name.lower().endswith(".kicad_pcb"):
+            raise ValueError(f"Selected target board does not exist or is not a .kicad_pcb: {cand}")
+        resolved_target = cand
+    elif all_boards:
+        resolved_target = all_boards[0]["path"]
+
+    if resolved_target is None:
+        raise ValueError(
+            f"No .kicad_pcb file found in {proj}. Open a KiCad PCB project before running Cloud Review."
+        )
+
+    # Backwards compatibility: single-board project with target_pcb=None preserves proj root
+    if target_pcb is None and len(all_boards) == 1:
+        scope_root = proj
+    else:
+        scope_root = resolved_target.parent
+
+    # Identify sibling boards & subboard directories to exclude so only target_pcb is packaged
+    subboard_dirs = _find_subboard_dirs(scope_root, resolved_target)
+    sibling_pcb_stems: Set[str] = set()
+    try:
+        for entry in resolved_target.parent.iterdir():
+            if (
+                entry.is_file()
+                and not entry.is_symlink()
+                and entry.name.lower().endswith(".kicad_pcb")
+                and entry.resolve() != resolved_target
+                and not _is_excluded_file(entry.name)
+            ):
+                sibling_pcb_stems.add(entry.stem.lower())
+    except OSError:
+        pass
+
+    # Preserve root schematic + all hierarchical sub-sheets referenced from it
+    root_sch = resolved_target.with_suffix(".kicad_sch")
+    referenced_sheets = _referenced_schematic_sheets(root_sch)
+
+    # BOM / variant filtering in target_pcb.parent
+    bom_candidates = discover_adjacent_boms(resolved_target)
+    bom_set = {p.resolve() for p in bom_candidates}
+    chosen_bom: Optional[Path] = None
+    if include_boms and selected_bom is not None:
+        chosen_bom = Path(selected_bom).resolve()
+        if not chosen_bom.is_file():
+            raise ValueError(f"Selected BOM file does not exist: {chosen_bom}")
 
     effective_total_cap = min(int(max_total_bytes), MAX_REVIEW_ZIP_BYTES - 512 * 1024)
     candidates: List[Tuple[Path, str, int]] = []
     skipped_excluded: List[str] = []
     skipped_large: List[str] = []
 
-    for root, dirs, files in os.walk(proj, followlinks=False):
-        # Prune excluded directories and symlinks in-place
+    for root, dirs, files in os.walk(scope_root, followlinks=False):
+        root_p = Path(root).resolve()
         kept_dirs: List[str] = []
         for d in sorted(dirs):
-            full_d = Path(root) / d
+            full_d = root_p / d
+            rel_d = full_d.relative_to(scope_root).as_posix() + "/"
             if full_d.is_symlink() or _is_excluded_dir(d):
-                skipped_excluded.append(str(full_d.relative_to(proj).as_posix()) + "/")
+                skipped_excluded.append(rel_d)
+                continue
+            if full_d.resolve() in subboard_dirs:
+                skipped_excluded.append(f"{rel_d} (other board)")
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
 
         for fname in sorted(files):
-            full_f = Path(root) / fname
-            rel_posix = full_f.relative_to(proj).as_posix()
+            full_f = root_p / fname
+            rel_posix = full_f.relative_to(scope_root).as_posix()
             if full_f.is_symlink() or _is_excluded_file(fname):
                 skipped_excluded.append(rel_posix)
                 continue
+
+            resolved_f = full_f.resolve()
             low_name = fname.lower()
             suffix = full_f.suffix.lower()
+
+            # Strictly include ONLY resolved_target as the .kicad_pcb
+            if suffix == ".kicad_pcb" and resolved_f != resolved_target:
+                skipped_excluded.append(f"{rel_posix} (sibling board)")
+                continue
+
+            # Exclude sibling board's bound metadata/schematic files (never drop hierarchical sub-sheets!)
+            if root_p == resolved_target.parent and sibling_pcb_stems:
+                stem_low = full_f.stem.lower()
+                if stem_low in sibling_pcb_stems and stem_low != resolved_target.stem.lower():
+                    if suffix in _BOARD_BOUND_EXTS:
+                        skipped_excluded.append(f"{rel_posix} (sibling board)")
+                        continue
+                    if suffix == ".kicad_sch" and resolved_f not in referenced_sheets:
+                        skipped_excluded.append(f"{rel_posix} (sibling board schematic)")
+                        continue
+
+            # Handle BOM selection / exclusion cleanly
+            if resolved_f in bom_set:
+                if not include_boms:
+                    skipped_excluded.append(f"{rel_posix} (BOM excluded)")
+                    continue
+                if chosen_bom is not None and resolved_f != chosen_bom:
+                    skipped_excluded.append(f"{rel_posix} (unselected BOM variant)")
+                    continue
+
             if low_name not in _ALLOWED_EXACT_NAMES and suffix not in _ALLOWED_EXTS:
                 continue
             try:
@@ -252,7 +526,7 @@ def zip_kicad_project(
             if size > max_file_bytes:
                 skipped_large.append(f"{rel_posix} ({size / (1024 * 1024):.1f} MB)")
                 continue
-            candidates.append((full_f, rel_posix, size))
+            candidates.append((resolved_f, rel_posix, size))
 
     # Sort critical KiCad design files first, shallower paths first
     candidates.sort(key=lambda item: (_file_priority(item[0]), item[1].count("/"), item[1]))
@@ -276,6 +550,63 @@ def zip_kicad_project(
         raise ValueError(
             f"No .kicad_pcb file found in {proj}. Open a KiCad PCB project before running Cloud Review."
         )
+
+    effective_selected_bom = chosen_bom
+    if include_boms and effective_selected_bom is None and len(bom_candidates) == 1:
+        effective_selected_bom = bom_candidates[0]
+
+    other_boards = [b for b in all_boards if b["path"] != resolved_target]
+    return {
+        "scope_root": scope_root,
+        "board_path": resolved_target,
+        "board_name": resolved_target.stem,
+        "board_rel": resolved_target.relative_to(scope_root).as_posix(),
+        "all_boards": all_boards,
+        "other_boards": other_boards,
+        "bom_candidates": bom_candidates,
+        "selected_bom": effective_selected_bom,
+        "include_boms": bool(include_boms),
+        "selected_entries": selected,
+        "files": [rel for _, rel, _ in selected],
+        "file_count": len(selected),
+        "uncompressed_bytes": total_uncompressed,
+        "skipped_excluded": skipped_excluded,
+        "skipped_large": skipped_large,
+    }
+
+
+def zip_kicad_project(
+    project_dir: Path,
+    *,
+    out_zip: Optional[Path] = None,
+    target_pcb: Optional[Path] = None,
+    selected_bom: Optional[Path] = None,
+    include_boms: bool = True,
+    max_file_bytes: int = MAX_REVIEW_FILE_BYTES,
+    max_total_bytes: int = 44 * 1024 * 1024,
+    max_files: int = 480,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Safely package a KiCad project (scoped to `target_pcb`) into a `.zip` for Cloud Review.
+
+    Includes KiCad design, library, netlist, selected BOM, and documentation files while
+    strictly excluding sibling boards, VCS dirs (`.git`), KiCad backups (`*-backups`), caches
+    (`fp-info-cache`), symlinks, secrets (`.env`, keys, tokens, credentials),
+    and files larger than `max_file_bytes` (default 25 MB), capping total
+    uncompressed payload below 45 MB (and <= 480 files).
+
+    Returns `(zip_path, summary_dict)`. Raises `ValueError` if no `.kicad_pcb`
+    file is found.
+    """
+    plan = plan_review_package(
+        project_dir,
+        target_pcb=target_pcb,
+        selected_bom=selected_bom,
+        include_boms=include_boms,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        max_files=max_files,
+    )
+    selected = plan["selected_entries"]
 
     if out_zip is not None:
         zip_path = Path(out_zip)
@@ -306,16 +637,15 @@ def zip_kicad_project(
             f"the {MAX_REVIEW_ZIP_BYTES // (1024 * 1024)} MB upload limit."
         )
 
-    pcb_files.sort(key=lambda p: (p.count("/"), p))
-    board_name = Path(pcb_files[0]).stem
     summary = {
-        "board_name": board_name,
-        "file_count": len(selected),
-        "uncompressed_bytes": total_uncompressed,
+        "board_name": plan["board_name"],
+        "board_path": str(plan["board_path"]),
+        "file_count": plan["file_count"],
+        "uncompressed_bytes": plan["uncompressed_bytes"],
         "compressed_bytes": compressed_bytes,
-        "files": [rel for _, rel, _ in selected],
-        "skipped_excluded": skipped_excluded,
-        "skipped_large": skipped_large,
+        "files": plan["files"],
+        "skipped_excluded": plan["skipped_excluded"],
+        "skipped_large": plan["skipped_large"],
     }
     return zip_path, summary
 
@@ -764,8 +1094,9 @@ def run_prefab_triage(
     configured_cli: str = "",
     offline: bool = False,
     timeout_s: int = 120,
+    target_pcb: Optional[Path] = None,
 ) -> TriageRunResult:
-    """Run local Coppr CLI Pre-Fab Triage against a KiCad project directory.
+    """Run local Coppr CLI Pre-Fab Triage against a KiCad project or specific `.kicad_pcb`.
 
     Never writes into the KiCad project directory; outputs go to a temp folder.
     """
@@ -789,9 +1120,20 @@ def run_prefab_triage(
             error=f"KiCad project directory does not exist: {proj}",
         )
 
-    readiness_path = proj / "out" / "readiness" / "readiness_report.json"
-    layout_path = proj / "out" / "readiness" / "layout_readiness_report.json"
-    check_path = proj / "out" / "check_report.json"
+    resolved_pcb: Optional[Path] = None
+    if target_pcb is not None:
+        cand = Path(target_pcb).resolve()
+        if cand.is_file():
+            resolved_pcb = cand
+
+    out_base = resolved_pcb.parent if resolved_pcb is not None else proj
+    readiness_path = out_base / "out" / "readiness" / "readiness_report.json"
+    layout_path = out_base / "out" / "readiness" / "layout_readiness_report.json"
+    check_path = out_base / "out" / "check_report.json"
+    if not (readiness_path.is_file() or layout_path.is_file() or check_path.is_file()):
+        readiness_path = proj / "out" / "readiness" / "readiness_report.json"
+        layout_path = proj / "out" / "readiness" / "layout_readiness_report.json"
+        check_path = proj / "out" / "check_report.json"
 
     with tempfile.TemporaryDirectory(prefix="coppr-kicad-triage-") as tmp:
         tmp_dir = Path(tmp)
@@ -807,11 +1149,12 @@ def run_prefab_triage(
             expected_json = out_json
         else:
             out_dir = tmp_dir / "review"
+            input_arg = str(resolved_pcb) if resolved_pcb is not None else str(proj)
             cmd = [
                 str(cli),
                 "review-kicad",
                 "--input",
-                str(proj),
+                input_arg,
                 "--out",
                 str(out_dir),
                 "--no-model",

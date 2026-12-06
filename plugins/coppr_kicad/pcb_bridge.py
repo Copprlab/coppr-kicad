@@ -41,18 +41,96 @@ def get_active_board() -> Any:
         return None
 
 
-def get_project_dir(board: Any = None) -> Optional[Path]:
-    """Return the KiCad project directory for the active or supplied board."""
+def get_active_board_path(board: Any = None) -> Optional[Path]:
+    """Return the resolved file path of the active or supplied board, or None."""
     active = board if board is not None else get_active_board()
     if active is None:
         return None
     try:
-        filename = active.GetFileName()
+        filename = str(active.GetFileName() or "").strip()
     except Exception:
         return None
     if not filename:
         return None
-    return Path(filename).resolve().parent
+    try:
+        return Path(filename).resolve()
+    except OSError:
+        return Path(filename)
+
+
+def get_project_dir(board: Any = None) -> Optional[Path]:
+    """Return the KiCad project directory for the active or supplied board."""
+    board_path = get_active_board_path(board)
+    return board_path.parent if board_path is not None else None
+
+
+def is_board_modified(board: Any = None) -> bool:
+    """Return True when the active or supplied KiCad board has unsaved changes."""
+    active = board if board is not None else get_active_board()
+    if active is None:
+        return False
+    checker = getattr(active, "IsModified", None)
+    if callable(checker):
+        try:
+            return bool(checker())
+        except Exception:
+            return False
+    return False
+
+
+def save_active_board(board: Any = None) -> Tuple[bool, str]:
+    """Save the open board to its current `.kicad_pcb` path on disk.
+
+    Returns ``(True, saved_path_str)`` on success or ``(False, error_message)``.
+    Works across KiCad 8, 9, and 10 (and gracefully with headless mock boards).
+    """
+    active = board if board is not None else get_active_board()
+    if active is None:
+        return False, "No active KiCad board is open."
+    try:
+        raw_filename = str(active.GetFileName() or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Could not inspect active board filename: {exc}"
+    if not raw_filename:
+        return (
+            False,
+            "The open board has not been saved to a file yet. Use File -> Save As in PCB Editor first.",
+        )
+
+    errors: List[str] = []
+    saved = False
+
+    # Prefer pcbnew.SaveBoard when running inside real KiCad; fall back to board.Save(filename)
+    if pcbnew is not None and callable(getattr(pcbnew, "SaveBoard", None)):
+        try:
+            res = pcbnew.SaveBoard(raw_filename, active)
+            if res is False:
+                errors.append("pcbnew.SaveBoard returned False")
+            else:
+                saved = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"pcbnew.SaveBoard failed: {exc}")
+
+    if not saved and callable(getattr(active, "Save", None)):
+        try:
+            res = active.Save(raw_filename)
+            if res is False:
+                errors.append("board.Save returned False")
+            else:
+                saved = True
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"board.Save failed: {exc}")
+
+    if not saved:
+        detail = "; ".join(errors) if errors else "pcbnew save API is unavailable outside KiCad"
+        return False, f"Could not save {Path(raw_filename).name}: {detail}"
+
+    _safe_refresh()
+    try:
+        resolved = str(Path(raw_filename).resolve())
+    except OSError:
+        resolved = raw_filename
+    return True, resolved
 
 
 def _make_point_mm(x_mm: float, y_mm: float) -> Any:
