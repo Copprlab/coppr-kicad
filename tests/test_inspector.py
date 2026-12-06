@@ -507,6 +507,10 @@ class InspectorAndApiV12Tests(unittest.TestCase):
             "SpinCtrl",
             "TheClipboard",
             "TextDataObject",
+            "PENSTYLE_SHORT_DASH",
+            "NullGraphicsBrush",
+            "NullGraphicsPen",
+            "EVT_NOTEBOOK_PAGE_CHANGED",
         ):
             self.assertIn(expected, used_wx_attrs)
 

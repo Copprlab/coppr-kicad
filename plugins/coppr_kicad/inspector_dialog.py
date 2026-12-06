@@ -14,6 +14,12 @@ from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .api import CopprApiClient, CopprApiError, format_cache_source, playground_run_url
+from .cad_preview import (
+    FootprintPreviewScene,
+    SymbolPreviewScene,
+    fit_bounds_to_viewport,
+    format_mm_compact,
+)
 from .inspector_model import (
     BBoxNorm,
     InspectorPackage,
@@ -301,6 +307,577 @@ if wx is not None:
                     break
 
 
+    def _paint_drafting_card_frame(
+        dc: wx.DC,
+        w: int,
+        h: int,
+        *,
+        header_title: str,
+        badge_text: str,
+        badge_bg: Tuple[int, int, int],
+        badge_fg: Tuple[int, int, int],
+        base_font: wx.Font,
+        header_h: int = 26,
+    ) -> None:
+        """Paint Coppr's calm drafting-paper card surface, dot grid, and header bar."""
+        dc.SetBrush(wx.Brush(colour("card_alt")))
+        dc.SetPen(wx.Pen(colour("rule"), 1))
+        dc.DrawRectangle(0, 0, w, h)
+
+        # Top header bar
+        dc.SetBrush(wx.Brush(colour("canvas_bg")))
+        dc.SetPen(wx.TRANSPARENT_PEN)
+        dc.DrawRectangle(1, 1, max(0, w - 2), header_h - 1)
+        dc.SetPen(wx.Pen(colour("rule"), 1))
+        dc.DrawLine(1, header_h, max(1, w - 1), header_h)
+
+        # Ultra-subtle drafting dot grid in the canvas body
+        dc.SetPen(wx.Pen(wx.Colour(225, 219, 208), 1))
+        step = 16
+        y = header_h + 12
+        while y < h - 18:
+            x = 12
+            while x < w - 8:
+                dc.DrawPoint(x, y)
+                x += step
+            y += step
+
+        # Header title (mono uppercase kicker)
+        hdr_font = make_font(base_font, delta=-2, bold=True, mono=True)
+        dc.SetFont(hdr_font)
+        dc.SetTextForeground(colour("ink"))
+        tw, th = dc.GetTextExtent(header_title)
+        dc.DrawText(header_title, 10, max(3, (header_h - th) // 2))
+
+        # Right status / count pill
+        if badge_text:
+            bw, bh = dc.GetTextExtent(badge_text)
+            pill_w = bw + 12
+            pill_h = min(header_h - 6, bh + 4)
+            px = max(14 + tw, w - pill_w - 8)
+            py = max(3, (header_h - pill_h) // 2)
+            dc.SetBrush(wx.Brush(wx.Colour(*badge_bg)))
+            dc.SetPen(wx.TRANSPARENT_PEN)
+            dc.DrawRoundedRectangle(px, py, pill_w, pill_h, 3)
+            dc.SetTextForeground(wx.Colour(*badge_fg))
+            dc.DrawText(badge_text, px + 6, py + max(1, (pill_h - bh) // 2))
+
+
+    class SymbolPreviewCanvas(wx.Panel):
+        """Crisp 2D vector preview of the generated 2.54 mm KiCad schematic symbol."""
+
+        _HEADER_H = 26
+        _FOOTER_H = 20
+
+        def __init__(self, parent: wx.Window, *, min_size: Tuple[int, int] = (260, 260)) -> None:
+            super().__init__(parent, style=wx.NO_BORDER)
+            self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+            self.SetMinSize(min_size)
+            self._scene: Optional[SymbolPreviewScene] = None
+            self._selected_pin: Optional[str] = None
+            self.Bind(wx.EVT_PAINT, self._on_paint)
+            self.Bind(wx.EVT_SIZE, self._on_size)
+
+        def set_scene(self, scene: Optional[SymbolPreviewScene]) -> None:
+            self._scene = scene
+            self.Refresh()
+
+        def set_selected_pin(self, pin_number: Optional[str]) -> None:
+            self._selected_pin = str(pin_number).strip() if pin_number else None
+            self.Refresh()
+
+        def _on_size(self, event: Any) -> None:
+            self.Refresh()
+            event.Skip()
+
+        def _on_paint(self, _event: Any) -> None:
+            dc = wx.AutoBufferedPaintDC(self)
+            w, h = self.GetClientSize()
+            if w < 20 or h < 20:
+                return
+
+            scene = self._scene
+            if scene is None or not scene.has_pins or scene.body is None:
+                _paint_drafting_card_frame(
+                    dc,
+                    w,
+                    h,
+                    header_title="KICAD SYMBOL · 2.54 MM",
+                    badge_text="NO PINS",
+                    badge_bg=PALETTE["rule"],
+                    badge_fg=PALETTE["muted"],
+                    base_font=self.GetFont(),
+                    header_h=self._HEADER_H,
+                )
+                msg = scene.empty_reason if scene else "No symbol preview loaded yet."
+                dc.SetFont(make_font(self.GetFont(), delta=-1))
+                dc.SetTextForeground(colour("muted"))
+                tw, th = dc.GetTextExtent(msg)
+                dc.DrawText(msg, max(12, (w - tw) // 2), self._HEADER_H + max(16, (h - self._HEADER_H - th) // 2))
+                return
+
+            _paint_drafting_card_frame(
+                dc,
+                w,
+                h,
+                header_title="KICAD SYMBOL · 2.54 MM",
+                badge_text=f"{scene.pin_count} PINS",
+                badge_bg=PALETTE["header_bg"],
+                badge_fg=PALETTE["header_fg"],
+                base_font=self.GetFont(),
+                header_h=self._HEADER_H,
+            )
+
+            canvas_top = self._HEADER_H + 4
+            canvas_h = max(40, h - canvas_top - self._FOOTER_H - 2)
+            xf = fit_bounds_to_viewport(scene.bounds, 4, canvas_top, max(40, w - 8), canvas_h, padding_px=12)
+
+            gc = wx.GraphicsContext.Create(dc)
+            bx, by, bw, bh = xf.rect(scene.body)
+
+            # Body rectangle (editorial warm ivory + deep architectural charcoal stroke)
+            if gc is not None:
+                gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(255, 253, 248))))
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(38, 35, 32), 2)))
+                gc.DrawRoundedRectangle(bx, by, bw, bh, 2.0)
+
+                # Subtle Coppr hairline along top inside edge of symbol body
+                gc.SetBrush(gc.CreateBrush(wx.Brush(colour("copper_accent"))))
+                gc.SetPen(wx.NullGraphicsPen)
+                gc.DrawRectangle(bx + 1.0, by + 1.0, max(0.0, bw - 2.0), 2.5)
+            else:
+                dc.SetBrush(wx.Brush(wx.Colour(255, 253, 248)))
+                dc.SetPen(wx.Pen(wx.Colour(38, 35, 32), 2))
+                dc.DrawRectangle(int(bx), int(by), int(bw), int(bh))
+
+            # Dynamic legible font scaling clamped safely for all DPIs
+            base_pt = self.GetFont().GetPointSize()
+            pin_pt = max(7, min(base_pt - 1, int(round(xf.scale * 1.08))))
+            num_pt = max(6, pin_pt - 1)
+            hdr_pt = max(7, min(base_pt, pin_pt + 1))
+
+            name_font = wx.Font(pin_pt, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
+            num_font = wx.Font(num_pt, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL)
+            num_bold_font = wx.Font(num_pt, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
+            ref_font = wx.Font(hdr_pt, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
+
+            term_r = max(2.0, min(3.4, xf.length(0.32)))
+
+            # Draw pins (stems, terminal dots, names, and numbers)
+            for pin in scene.pins:
+                selected = bool(self._selected_pin and pin.number == self._selected_pin)
+                if selected:
+                    stem_col = colour("copper_accent")
+                    name_col = colour("bronze_fg")
+                    pen_w = 2
+                elif pin.has_override:
+                    stem_col = colour("indigo_fg")
+                    name_col = colour("indigo_fg")
+                    pen_w = 2
+                elif pin.role_tone == "power":
+                    stem_col = wx.Colour(138, 76, 32)
+                    name_col = wx.Colour(122, 66, 26)
+                    pen_w = 1
+                elif pin.role_tone == "ground":
+                    stem_col = wx.Colour(75, 85, 99)
+                    name_col = wx.Colour(62, 70, 82)
+                    pen_w = 1
+                elif pin.role_tone == "nc":
+                    stem_col = wx.Colour(156, 149, 139)
+                    name_col = wx.Colour(135, 128, 118)
+                    pen_w = 1
+                else:
+                    stem_col = wx.Colour(43, 38, 34)
+                    name_col = colour("ink")
+                    pen_w = 1
+
+                tx, ty = xf.point(pin.tip_x_mm, pin.tip_y_mm)
+                px_b, py_b = xf.point(pin.body_x_mm, pin.body_y_mm)
+
+                if gc is not None:
+                    gc.SetPen(gc.CreatePen(wx.Pen(stem_col, pen_w + (1 if selected else 0))))
+                    path = gc.CreatePath()
+                    path.MoveToPoint(tx, ty)
+                    path.AddLineToPoint(px_b, py_b)
+                    gc.StrokePath(path)
+
+                    if pin.role_tone == "nc":
+                        cross = term_r * 0.95
+                        cpath = gc.CreatePath()
+                        cpath.MoveToPoint(tx - cross, ty - cross)
+                        cpath.AddLineToPoint(tx + cross, ty + cross)
+                        cpath.MoveToPoint(tx - cross, ty + cross)
+                        cpath.AddLineToPoint(tx + cross, ty - cross)
+                        gc.StrokePath(cpath)
+                    else:
+                        gc.SetBrush(gc.CreateBrush(wx.Brush(colour("copper_accent") if selected else colour("card_alt"))))
+                        gc.SetPen(gc.CreatePen(wx.Pen(stem_col, 1)))
+                        gc.DrawEllipse(tx - term_r, ty - term_r, term_r * 2.0, term_r * 2.0)
+
+                    # Pin name inside body
+                    gc.SetFont(name_font, name_col)
+                    nx, ny = xf.point(pin.name_x_mm, pin.name_y_mm)
+                    ntw, nth = gc.GetTextExtent(pin.name)
+                    if pin.side == "left":
+                        gc.DrawText(pin.name, nx, ny - nth / 2.0)
+                    elif pin.side == "right":
+                        gc.DrawText(pin.name, nx - ntw, ny - nth / 2.0)
+                    elif pin.side == "top":
+                        gc.DrawText(pin.name, nx - ntw / 2.0, ny - nth / 2.0)
+                    else:
+                        gc.DrawText(pin.name, nx - ntw / 2.0, ny - nth / 2.0)
+
+                    # Pin number outside body along stem
+                    gc.SetFont(num_bold_font if selected else num_font, colour("bronze_fg") if selected else colour("muted"))
+                    mx, my = xf.point(pin.num_x_mm, pin.num_y_mm)
+                    mtw, mth = gc.GetTextExtent(pin.number)
+                    if pin.side in ("left", "right"):
+                        gc.DrawText(pin.number, mx - mtw / 2.0, my - mth)
+                    else:
+                        gc.DrawText(pin.number, mx, my - mth / 2.0)
+                else:
+                    dc.SetPen(wx.Pen(stem_col, pen_w))
+                    dc.DrawLine(int(tx), int(ty), int(px_b), int(py_b))
+
+            # Reference designator header (U?) and MPN value footer
+            rx, ry = xf.point(*scene.ref_pos_mm)
+            vx, vy = xf.point(*scene.val_pos_mm)
+            ref_txt = f"{scene.ref_prefix}?"
+            val_txt = scene.mpn
+
+            if gc is not None:
+                gc.SetFont(ref_font, colour("ink"))
+                rtw, rth = gc.GetTextExtent(ref_txt)
+                gc.DrawText(ref_txt, rx - rtw / 2.0, ry - rth / 2.0)
+
+                gc.SetFont(ref_font, colour("bronze_fg"))
+                vtw, vth = gc.GetTextExtent(val_txt)
+                gc.DrawText(val_txt, vx - vtw / 2.0, vy - vth / 2.0)
+
+            # Subtle micro-footer metadata
+            foot_font = make_font(self.GetFont(), delta=-2, mono=True)
+            dc.SetFont(foot_font)
+            dc.SetTextForeground(colour("muted"))
+            groups_map = dict(scene.group_counts)
+            left_foot = f"{scene.ref_prefix}? · {scene.grid_mm:.2f}mm grid"
+            right_foot = f"L:{groups_map.get('left', 0)} R:{groups_map.get('right', 0)} Pwr:{groups_map.get('top', 0)} GND:{groups_map.get('bottom', 0)}"
+            _, fh = dc.GetTextExtent(left_foot)
+            fy = h - self._FOOTER_H + max(1, (self._FOOTER_H - fh) // 2)
+            dc.DrawText(left_foot, 9, fy)
+            rfw, _ = dc.GetTextExtent(right_foot)
+            if w - rfw - 9 > 140:
+                dc.DrawText(right_foot, w - rfw - 9, fy)
+
+
+    class FootprintPreviewCanvas(wx.Panel):
+        """Crisp 2D vector preview of the generated KiCad PCB footprint in mm."""
+
+        _HEADER_H = 26
+        _FOOTER_H = 20
+
+        def __init__(self, parent: wx.Window, *, min_size: Tuple[int, int] = (260, 260)) -> None:
+            super().__init__(parent, style=wx.NO_BORDER)
+            self.SetBackgroundStyle(wx.BG_STYLE_PAINT)
+            self.SetMinSize(min_size)
+            self._scene: Optional[FootprintPreviewScene] = None
+            self.Bind(wx.EVT_PAINT, self._on_paint)
+            self.Bind(wx.EVT_SIZE, self._on_size)
+
+        def set_scene(self, scene: Optional[FootprintPreviewScene]) -> None:
+            self._scene = scene
+            self.Refresh()
+
+        def _on_size(self, event: Any) -> None:
+            self.Refresh()
+            event.Skip()
+
+        def _on_paint(self, _event: Any) -> None:
+            dc = wx.AutoBufferedPaintDC(self)
+            w, h = self.GetClientSize()
+            if w < 20 or h < 20:
+                return
+
+            scene = self._scene
+            if scene is None or not scene.has_geometry:
+                pkg_lbl = (scene.package_name[:18].upper() if scene else "LAND PATTERN")
+                _paint_drafting_card_frame(
+                    dc,
+                    w,
+                    h,
+                    header_title=f"PCB FOOTPRINT · {pkg_lbl}",
+                    badge_text="NO LAND PATTERN",
+                    badge_bg=PALETTE["bronze_bg"],
+                    badge_fg=PALETTE["bronze_fg"],
+                    base_font=self.GetFont(),
+                    header_h=self._HEADER_H,
+                )
+                self._paint_empty_guard(dc, w, h, scene.empty_reason if scene else "No land pattern extracted.")
+                return
+
+            if scene.needs_review:
+                badge_txt, b_bg, b_fg = "NEEDS REVIEW", PALETTE["bronze_bg"], PALETTE["bronze_fg"]
+            else:
+                badge_txt, b_bg, b_fg = "VERIFIED", PALETTE["green_bg"], PALETTE["green_fg"]
+
+            _paint_drafting_card_frame(
+                dc,
+                w,
+                h,
+                header_title=f"PCB FOOTPRINT · {scene.package_name[:18].upper()}",
+                badge_text=badge_txt,
+                badge_bg=b_bg,
+                badge_fg=b_fg,
+                base_font=self.GetFont(),
+                header_h=self._HEADER_H,
+            )
+
+            canvas_top = self._HEADER_H + 4
+            canvas_h = max(40, h - canvas_top - self._FOOTER_H - 2)
+            xf = fit_bounds_to_viewport(scene.bounds, 4, canvas_top, max(40, w - 8), canvas_h, padding_px=12)
+
+            gc = wx.GraphicsContext.Create(dc)
+            if gc is None:
+                return
+
+            # 1. Origin crosshair at (0, 0)
+            ox, oy = xf.point(0.0, 0.0)
+            gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(210, 203, 191), 1)))
+            cpath = gc.CreatePath()
+            cpath.MoveToPoint(ox - 7.0, oy)
+            cpath.AddLineToPoint(ox + 7.0, oy)
+            cpath.MoveToPoint(ox, oy - 7.0)
+            cpath.AddLineToPoint(ox, oy + 7.0)
+            gc.StrokePath(cpath)
+
+            # 2. Courtyard dashed outline (F.CrtYd)
+            if scene.courtyard is not None:
+                cx, cy, cw, ch = xf.rect(scene.courtyard)
+                gc.SetBrush(wx.NullGraphicsBrush)
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(138, 131, 121), 1, wx.PENSTYLE_SHORT_DASH)))
+                gc.DrawRectangle(cx, cy, cw, ch)
+
+            # 3. Package body outline (F.Fab / F.SilkS) with Pin-1 corner chamfer
+            if scene.body is not None:
+                bx, by, bw, bh = xf.rect(scene.body)
+                chamfer = min(bw, bh) * 0.14
+                bpath = gc.CreatePath()
+                bpath.MoveToPoint(bx + chamfer, by)
+                bpath.AddLineToPoint(bx + bw, by)
+                bpath.AddLineToPoint(bx + bw, by + bh)
+                bpath.AddLineToPoint(bx, by + bh)
+                bpath.AddLineToPoint(bx, by + chamfer)
+                bpath.CloseSubpath()
+                gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(235, 229, 218, 155))))
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(46, 42, 38), 1)))
+                gc.DrawPath(bpath)
+
+                # Subtle silkscreen edge bars (top & bottom of body)
+                silk_pad = max(2.0, xf.length(0.14))
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(65, 60, 54), 2)))
+                spath = gc.CreatePath()
+                spath.MoveToPoint(bx + chamfer, by - silk_pad)
+                spath.AddLineToPoint(bx + bw, by - silk_pad)
+                spath.MoveToPoint(bx, by + bh + silk_pad)
+                spath.AddLineToPoint(bx + bw, by + bh + silk_pad)
+                gc.StrokePath(spath)
+
+            # 4. Copper pads (F.Cu): draw thermal pads first so perimeter pads never get obscured
+            base_pt = self.GetFont().GetPointSize()
+            pad_pt = max(6, min(base_pt - 1, int(round(xf.length(scene.pad_font_mm) * 0.85))))
+            pad_font = wx.Font(pad_pt, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD)
+            cr, cg, cb = PALETTE["copper_accent"]
+
+            ordered_pads = sorted(scene.pads, key=lambda p: (0 if p.thermal_pad else 1))
+            for pad in ordered_pads:
+                px, py, pw, ph = xf.rect(pad.rect)
+                fill_col = wx.Colour(186, 110, 56, 215) if pad.thermal_pad else wx.Colour(cr, cg, cb, 232)
+                edge_col = wx.Colour(125, 62, 23, 255)
+                gc.SetBrush(gc.CreateBrush(wx.Brush(fill_col)))
+                gc.SetPen(gc.CreatePen(wx.Pen(edge_col, 1)))
+
+                if pad.shape == "circle":
+                    d = min(pw, ph)
+                    pcx, pcy = xf.point(pad.x_mm, pad.y_mm)
+                    gc.DrawEllipse(pcx - d / 2.0, pcy - d / 2.0, d, d)
+                elif pad.shape in ("roundrect", "oval") and pad.corner_radius_mm > 0.0:
+                    rad = min(pw / 2.0, ph / 2.0, xf.length(pad.corner_radius_mm))
+                    gc.DrawRoundedRectangle(px, py, pw, ph, rad)
+                else:
+                    gc.DrawRoundedRectangle(px, py, pw, ph, 1.0)
+
+                # Thermal pad solder-paste stencil aperture windows (F.Paste)
+                if pad.paste_windows:
+                    gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(252, 248, 240, 115))))
+                    gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(125, 62, 23, 150), 1)))
+                    for win in pad.paste_windows:
+                        wx0, wy0, ww0, wh0 = xf.rect(win)
+                        gc.DrawRectangle(wx0, wy0, ww0, wh0)
+
+                # Through-hole drill cutout
+                if pad.drill_mm is not None and pad.drill_mm > 0.0:
+                    dd = xf.length(pad.drill_mm)
+                    pcx, pcy = xf.point(pad.x_mm, pad.y_mm)
+                    gc.SetBrush(gc.CreateBrush(wx.Brush(colour("card_alt"))))
+                    gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(46, 42, 38), 1)))
+                    gc.DrawEllipse(pcx - dd / 2.0, pcy - dd / 2.0, dd, dd)
+
+                # Pad number label (only if cleanly legible without clipping)
+                lx, ly = xf.point(pad.label_x_mm, pad.label_y_mm)
+                lbl_col = wx.Colour(255, 253, 249) if pad.label_inside else colour("ink")
+                gc.SetFont(pad_font, lbl_col)
+                ltw, lth = gc.GetTextExtent(pad.number)
+                if not pad.label_inside or (ltw <= pw - 3.0 and lth <= ph - 2.0):
+                    if pad.thermal_pad and pad.paste_windows:
+                        # Crisp backing pill so thermal pad label pops cleanly over paste grid
+                        gc.SetBrush(gc.CreateBrush(wx.Brush(wx.Colour(115, 56, 20, 225))))
+                        gc.SetPen(wx.NullGraphicsPen)
+                        gc.DrawRoundedRectangle(
+                            lx - ltw / 2.0 - 4.0,
+                            ly - lth / 2.0 - 1.5,
+                            ltw + 8.0,
+                            lth + 3.0,
+                            2.5,
+                        )
+                    gc.DrawText(pad.number, lx - ltw / 2.0, ly - lth / 2.0)
+
+            # 5. Pin-1 dot marker
+            if scene.pin1 is not None:
+                p1x, p1y = xf.point(scene.pin1.x_mm, scene.pin1.y_mm)
+                r = max(3.2, min(6.0, xf.length(scene.pin1.radius_mm)))
+                gc.SetBrush(gc.CreateBrush(wx.Brush(colour("bronze_fg"))))
+                gc.SetPen(gc.CreatePen(wx.Pen(wx.Colour(38, 35, 32), 1)))
+                gc.DrawEllipse(p1x - r, p1y - r, r * 2.0, r * 2.0)
+
+            # 6. Calibrated scale bar in mm
+            if scene.scale_bar is not None:
+                sb = scene.scale_bar
+                sx1, sy = xf.point(sb.x1_mm, sb.y_mm)
+                sx2, _ = xf.point(sb.x2_mm, sb.y_mm)
+                tk = max(3.0, min(6.0, xf.length(sb.tick_mm)))
+                gc.SetPen(gc.CreatePen(wx.Pen(colour("ink"), 1)))
+                spath = gc.CreatePath()
+                spath.MoveToPoint(sx1, sy)
+                spath.AddLineToPoint(sx2, sy)
+                spath.MoveToPoint(sx1, sy - tk)
+                spath.AddLineToPoint(sx1, sy + tk)
+                spath.MoveToPoint(sx2, sy - tk)
+                spath.AddLineToPoint(sx2, sy + tk)
+                gc.StrokePath(spath)
+
+                sc_font = make_font(self.GetFont(), delta=-2, bold=True, mono=True)
+                gc.SetFont(sc_font, colour("ink"))
+                _, sth = gc.GetTextExtent(sb.label)
+                gc.DrawText(sb.label, sx1, sy + tk + 1.0)
+
+            # 7. Subtle DRAFT watermark badge if NEEDS REVIEW
+            if scene.needs_review:
+                draft_txt = "DRAFT · CHECK VS DATASHEET"
+                dfont = make_font(self.GetFont(), delta=-2, bold=True, mono=True)
+                gc.SetFont(dfont, colour("bronze_fg"))
+                dtw, dth = gc.GetTextExtent(draft_txt)
+                dx0 = max(8.0, w - dtw - 18.0)
+                dy0 = h - self._FOOTER_H - dth - 8.0
+                gc.SetBrush(gc.CreateBrush(wx.Brush(colour("bronze_bg"))))
+                gc.SetPen(gc.CreatePen(wx.Pen(colour("copper_accent"), 1)))
+                gc.DrawRoundedRectangle(dx0, dy0, dtw + 10.0, dth + 4.0, 3.0)
+                gc.DrawText(draft_txt, dx0 + 5.0, dy0 + 2.0)
+
+            # 8. Micro-footer summary + calm legend
+            foot_font = make_font(self.GetFont(), delta=-2, mono=True)
+            dc.SetFont(foot_font)
+            dc.SetTextForeground(colour("muted"))
+            ep_tag = " (EP)" if scene.thermal_pad_count else ""
+            left_foot = f"{len(scene.pads)} pads{ep_tag} · {format_mm_compact(scene.span_x_mm)}x{format_mm_compact(scene.span_y_mm)} mm"
+            right_foot = "F.Cu · F.Fab · CrtYd"
+            lfw, fh = dc.GetTextExtent(left_foot)
+            fy = h - self._FOOTER_H + max(1, (self._FOOTER_H - fh) // 2)
+            dc.DrawText(left_foot, 9, fy)
+            rfw, _ = dc.GetTextExtent(right_foot)
+            if w - rfw - 9 > lfw + 18:
+                dc.DrawText(right_foot, w - rfw - 9, fy)
+
+        def _paint_empty_guard(self, dc: wx.DC, w: int, h: int, reason: str) -> None:
+            card_w = min(max(180, w - 32), 300)
+            card_h = 84
+            cx = max(12, (w - card_w) // 2)
+            cy = self._HEADER_H + max(14, (h - self._HEADER_H - card_h) // 2)
+
+            dc.SetBrush(wx.Brush(colour("card_bg")))
+            dc.SetPen(wx.Pen(colour("rule"), 1))
+            dc.DrawRoundedRectangle(cx, cy, card_w, card_h, 4)
+
+            dc.SetFont(make_font(self.GetFont(), delta=-1, bold=True))
+            dc.SetTextForeground(colour("ink"))
+            title = "No Land Pattern Geometry"
+            tw, _ = dc.GetTextExtent(title)
+            dc.DrawText(title, cx + max(10, (card_w - tw) // 2), cy + 14)
+
+            dc.SetFont(make_font(self.GetFont(), delta=-2))
+            dc.SetTextForeground(colour("muted"))
+            lines = ["Footprints are never fabricated.", "Verify package drawing or assign in KiCad."]
+            y = cy + 38
+            for ln in lines:
+                lw, _ = dc.GetTextExtent(ln)
+                dc.DrawText(ln, cx + max(8, (card_w - lw) // 2), y)
+                y += 16
+
+
+    class CadSplitPreviewPanel(wx.Panel):
+        """Side-by-side Symbol | Footprint live preview panel with clean mode toggle."""
+
+        def __init__(self, parent: wx.Window) -> None:
+            super().__init__(parent)
+            self.SetBackgroundColour(colour("card_bg"))
+            self._mode: str = "both"  # "both" | "symbol" | "footprint"
+
+            root = wx.BoxSizer(wx.VERTICAL)
+
+            bar = wx.BoxSizer(wx.HORIZONTAL)
+            lbl = wx.StaticText(self, label=escape_wx_label("Generated KiCad Preview"))
+            lbl.SetFont(make_font(lbl.GetFont(), delta=-1, bold=True))
+            lbl.SetForegroundColour(colour("ink"))
+            bar.Add(lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+
+            self._mode_btns: Dict[str, wx.Button] = {}
+            for key, title in (("both", "Symbol && Footprint"), ("symbol", "Symbol"), ("footprint", "Footprint")):
+                btn = wx.Button(self, label=title, size=(-1, 24))
+                btn.SetFont(make_font(btn.GetFont(), delta=-2, bold=(key == "both")))
+                btn.Bind(wx.EVT_BUTTON, lambda _e, m=key: self.set_mode(m))
+                self._mode_btns[key] = btn
+                bar.Add(btn, 0, wx.LEFT, 4)
+
+            root.Add(bar, 0, wx.EXPAND | wx.BOTTOM, 6)
+
+            self._canvas_row = wx.BoxSizer(wx.HORIZONTAL)
+            self.symbol_canvas = SymbolPreviewCanvas(self, min_size=(240, 295))
+            self.footprint_canvas = FootprintPreviewCanvas(self, min_size=(240, 295))
+            self._canvas_row.Add(self.symbol_canvas, 1, wx.EXPAND | wx.RIGHT, 8)
+            self._canvas_row.Add(self.footprint_canvas, 1, wx.EXPAND)
+            root.Add(self._canvas_row, 1, wx.EXPAND)
+
+            self.SetSizer(root)
+
+        def set_mode(self, mode: str) -> None:
+            if mode not in ("both", "symbol", "footprint"):
+                return
+            self._mode = mode
+            for key, btn in self._mode_btns.items():
+                btn.SetFont(make_font(btn.GetFont(), delta=-2, bold=(key == mode)))
+            self.symbol_canvas.Show(mode in ("both", "symbol"))
+            self.footprint_canvas.Show(mode in ("both", "footprint"))
+            self._canvas_row.Layout()
+            self.Layout()
+            self.Refresh()
+
+        def set_scenes(
+            self,
+            symbol_scene: Optional[SymbolPreviewScene],
+            footprint_scene: Optional[FootprintPreviewScene],
+        ) -> None:
+            self.symbol_canvas.set_scene(symbol_scene)
+            self.footprint_canvas.set_scene(footprint_scene)
+
+
     class DatasheetInspectorDialog(wx.Dialog):
         """Playground-style split-pane inspector: Datasheet Page Viewer + Verification Workbench."""
 
@@ -541,6 +1118,7 @@ if wx is not None:
             self._nb.AddPage(self._build_verification_tab(self._nb), "Verification (481 Checks)")
             self._nb.AddPage(self._build_package_tab(self._nb), "Package & Footprint")
             self._nb.AddPage(self._build_orderables_tab(self._nb), "Orderables")
+            self._nb.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_tab_changed)
             vbox.Add(self._nb, 1, wx.EXPAND)
 
             pane.SetSizer(vbox)
@@ -604,6 +1182,9 @@ if wx is not None:
             tab.SetBackgroundColour(colour("card_bg"))
             vbox = wx.BoxSizer(wx.VERTICAL)
 
+            self._pinout_sym_preview = SymbolPreviewCanvas(tab, min_size=(300, 210))
+            vbox.Add(self._pinout_sym_preview, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
+
             self._pins_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
             for idx, (head, width) in enumerate([
                 ("Pin #", 60),
@@ -619,7 +1200,7 @@ if wx is not None:
 
             self._pin_cite_lbl = wx.StaticText(
                 tab,
-                label="Click any pin row to jump to its pinout table or package diagram page.",
+                label="Click any pin row to highlight it on the generated symbol and jump to its datasheet page.",
             )
             self._pin_cite_lbl.SetForegroundColour(colour("muted"))
             vbox.Add(self._pin_cite_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
@@ -714,18 +1295,23 @@ if wx is not None:
             )
             self._pkg_banner_lbl.SetFont(make_font(self._pkg_banner_lbl.GetFont(), bold=True))
             self._pkg_banner_lbl.SetForegroundColour(colour("ink"))
-            b_sizer.Add(self._pkg_banner_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 10)
+            b_sizer.Add(self._pkg_banner_lbl, 1, wx.ALIGN_CENTER_VERTICAL | wx.ALL, 8)
             self._pkg_banner.SetSizer(b_sizer)
-            vbox.Add(self._pkg_banner, 0, wx.EXPAND | wx.ALL, 8)
+            vbox.Add(self._pkg_banner, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.TOP, 8)
+
+            # Side-by-side live Generated KiCad Symbol & PCB Footprint preview panel
+            self._cad_preview_panel = CadSplitPreviewPanel(tab)
+            vbox.Add(self._cad_preview_panel, 3, wx.EXPAND | wx.ALL, 8)
 
             self._pkg_summary_lbl = wx.StaticText(tab, label="")
+            self._pkg_summary_lbl.SetFont(make_font(self._pkg_summary_lbl.GetFont(), delta=-1))
             self._pkg_summary_lbl.SetForegroundColour(colour("ink"))
-            vbox.Add(self._pkg_summary_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            vbox.Add(self._pkg_summary_lbl, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 6)
 
-            self._pkg_dims_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL)
-            self._pkg_dims_list.InsertColumn(0, "Dimension / Check", width=260)
-            self._pkg_dims_list.InsertColumn(1, "Value / Detail", width=390)
-            vbox.Add(self._pkg_dims_list, 1, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+            self._pkg_dims_list = wx.ListCtrl(tab, style=wx.LC_REPORT | wx.LC_SINGLE_SEL, size=(-1, 145))
+            self._pkg_dims_list.InsertColumn(0, "Dimension / Check", width=220)
+            self._pkg_dims_list.InsertColumn(1, "Value / Detail", width=410)
+            vbox.Add(self._pkg_dims_list, 2, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
 
             act = wx.BoxSizer(wx.HORIZONTAL)
             self._pkg_jump_btn = wx.Button(tab, label="Jump to Package Drawing Page")
@@ -825,20 +1411,20 @@ if wx is not None:
             self._snapshot = snap
             self._page_numbers = snap.page_numbers()
 
-            # Update header badges
-            if snap.cached:
-                src = format_cache_source(snap.cache_source)
-                self._status_pill.set_text(
-                    f"CACHED · $0.00 ({src})",
-                    bg_name="dark_teal_bg",
-                    fg_name="dark_teal_fg",
-                )
-            elif snap.needs_review_count > 0 and snap.status == "succeeded":
+            # Update header badges (keep status pill & cost pill non-redundant so actions never clip)
+            if snap.needs_review_count > 0 and snap.status == "succeeded":
                 self._status_pill.set_text("NEEDS REVIEW", bg_name="dark_amber_bg", fg_name="dark_amber_fg")
             elif snap.status == "succeeded":
                 self._status_pill.set_text("VERIFIED", bg_name="dark_green_bg", fg_name="dark_green_fg")
             elif snap.status == "failed":
                 self._status_pill.set_text("FAILED", bg_name="dark_crimson_bg", fg_name="dark_crimson_fg")
+            elif snap.cached:
+                src = format_cache_source(snap.cache_source)
+                self._status_pill.set_text(
+                    f"CACHED ({src})",
+                    bg_name="dark_teal_bg",
+                    fg_name="dark_teal_fg",
+                )
             else:
                 self._status_pill.set_text(
                     (snap.status or "RUNNING").upper(),
@@ -854,8 +1440,9 @@ if wx is not None:
                 bg_name="dark_indigo_bg" if snap.org_override_count > 0 else "header_pill_bg",
                 fg_name="dark_indigo_fg" if snap.org_override_count > 0 else "header_pill_fg",
             )
+            cost_txt = "CACHED · $0.00" if snap.cached else (snap.cost_short or "-")
             self._cost_pill.set_text(
-                "CACHED · $0.00" if snap.cached else (snap.cost_short or "-"),
+                cost_txt,
                 bg_name="dark_teal_bg" if snap.cached else "header_pill_bg",
                 fg_name="dark_teal_fg" if snap.cached else "copper_gold",
             )
@@ -933,6 +1520,8 @@ if wx is not None:
         def _render_pins_table(self) -> None:
             self._pins_list.DeleteAllItems()
             self._visible_pins = list(self._snapshot.pins)
+            self._pinout_sym_preview.set_scene(self._snapshot.build_symbol_preview())
+            self._pinout_sym_preview.set_selected_pin(None)
             for pin in self._visible_pins:
                 row = self._pins_list.InsertItem(self._pins_list.GetItemCount(), pin.number)
                 self._pins_list.SetItem(row, 1, pin.name)
@@ -1009,6 +1598,10 @@ if wx is not None:
 
         def _render_package_tab(self) -> None:
             self._pkg_dims_list.DeleteAllItems()
+            sym_scene = self._snapshot.build_symbol_preview()
+            fp_scene = self._snapshot.build_footprint_preview(0)
+            self._cad_preview_panel.set_scenes(sym_scene, fp_scene)
+
             if not self._snapshot.packages:
                 self._pkg_banner.SetBackgroundColour(colour("card_alt"))
                 self._pkg_banner_lbl.SetForegroundColour(colour("muted"))
@@ -1019,7 +1612,13 @@ if wx is not None:
                 return
 
             pkg: InspectorPackage = self._snapshot.packages[0]
-            if pkg.status == "verified" and not pkg.open_checks:
+            if pkg.effective_status in ("verified", "org_override") and not pkg.open_checks and pkg.has_pad_geometry:
+                self._pkg_banner.SetBackgroundColour(colour("green_bg"))
+                self._pkg_banner_lbl.SetForegroundColour(colour("green_fg"))
+                self._pkg_banner_lbl.SetLabel(
+                    escape_wx_label(f"VERIFIED LAND PATTERN — {pkg.name} (ready for KiCad footprint import)")
+                )
+            elif pkg.status == "verified" and not pkg.open_checks:
                 self._pkg_banner.SetBackgroundColour(colour("green_bg"))
                 self._pkg_banner_lbl.SetForegroundColour(colour("green_fg"))
                 self._pkg_banner_lbl.SetLabel(
@@ -1035,18 +1634,21 @@ if wx is not None:
                 )
             self._pkg_banner.Refresh()
 
-            summary_bits = [f"Package: {pkg.name}"]
-            if pkg.drawing_id:
-                summary_bits.append(f"Drawing: {pkg.drawing_id}")
-            if pkg.terminal_count:
-                summary_bits.append(f"Terminals: {pkg.terminal_count}")
+            summary_bits = [pkg.name]
+            if pkg.drawing_id and pkg.drawing_id.lower() not in pkg.name.lower():
+                summary_bits.append(f"Drawing {pkg.drawing_id}")
             if pkg.pad_count:
-                summary_bits.append(f"Pads: {pkg.pad_count}")
+                pad_lbl = f"{pkg.pad_count} pads"
+                if fp_scene.thermal_pad_count:
+                    pad_lbl += " (incl. EP)"
+                summary_bits.append(pad_lbl)
+            elif pkg.terminal_count:
+                summary_bits.append(f"{pkg.terminal_count} terminals")
             if pkg.body_summary != "-":
-                summary_bits.append(f"Body: {pkg.body_summary}")
+                summary_bits.append(f"Body {pkg.body_summary}")
             if pkg.page:
                 summary_bits.append(f"Datasheet p. {pkg.page}")
-            self._pkg_summary_lbl.SetLabel(escape_wx_label("  |  ".join(summary_bits)))
+            self._pkg_summary_lbl.SetLabel(escape_wx_label("  ·  ".join(summary_bits)))
             self._pkg_jump_btn.Enable(bool(pkg.page))
 
             for k, v in pkg.dimensions:
@@ -1092,6 +1694,7 @@ if wx is not None:
             if idx < 0 or idx >= len(self._visible_pins):
                 return
             pin = self._visible_pins[idx]
+            self._pinout_sym_preview.set_selected_pin(pin.number)
             cite = pin.citation or f"Pin {pin.number} ({pin.name}) — {pin.electrical_type}"
             self._pin_cite_lbl.SetLabel(escape_wx_label(cite))
             if pin.page:
@@ -1121,6 +1724,20 @@ if wx is not None:
                     " · ".join(cite_parts),
                 )
 
+        def _on_tab_changed(self, event: Any) -> None:
+            sel = event.GetSelection()
+            # Tab 3 is "Package & Footprint": auto-sync left viewer to the mechanical drawing page
+            if sel == 3 and self._snapshot.packages:
+                pkg = self._snapshot.packages[0]
+                if pkg.page and self._current_page != pkg.page:
+                    self._jump_to_citation(
+                        pkg.page,
+                        pkg.bbox_norm,
+                        f"p. {pkg.page} · {pkg.name}",
+                        f"Package & land pattern drawing {pkg.name} ({pkg.drawing_id or 'outline'}) · p. {pkg.page}",
+                    )
+            event.Skip()
+
         def _on_jump_package_page(self, _event: Any) -> None:
             if not self._snapshot.packages:
                 return
@@ -1128,7 +1745,7 @@ if wx is not None:
             if pkg.page:
                 self._jump_to_citation(
                     pkg.page,
-                    None,
+                    pkg.bbox_norm,
                     f"p. {pkg.page} · {pkg.name}",
                     f"Package drawing {pkg.name} ({pkg.drawing_id or 'outline'}) · p. {pkg.page}",
                 )
@@ -1541,5 +2158,8 @@ if wx is not None:
             return dict(self._payload)
 else:  # pragma: no cover - exercised outside KiCad
     DatasheetPageCanvas = None  # type: ignore[assignment]
+    SymbolPreviewCanvas = None  # type: ignore[assignment]
+    FootprintPreviewCanvas = None  # type: ignore[assignment]
+    CadSplitPreviewPanel = None  # type: ignore[assignment]
     DatasheetInspectorDialog = None  # type: ignore[assignment]
     OrgOverrideModalDialog = None  # type: ignore[assignment]

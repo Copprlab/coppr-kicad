@@ -12,6 +12,16 @@ import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .api import format_cache_source, is_cached_job
+from .cad_preview import (
+    FootprintPadInput,
+    FootprintPreviewScene,
+    RectMM,
+    SymbolPreviewScene,
+    build_footprint_preview_scene,
+    build_symbol_preview_scene,
+    parse_raw_body_rect,
+    parse_raw_pads,
+)
 
 BBoxNorm = Tuple[float, float, float, float]
 
@@ -369,10 +379,17 @@ class InspectorPackage:
     open_checks: Tuple[str, ...] = ()
     note: str = ""
     org_override: Optional[InspectorOrgOverride] = None
+    pads: Tuple[FootprintPadInput, ...] = ()
+    body_rect: Optional[RectMM] = None
+    bbox_norm: Optional[BBoxNorm] = None
 
     @property
     def effective_status(self) -> str:
         return "org_override" if self.org_override is not None else self.status
+
+    @property
+    def has_pad_geometry(self) -> bool:
+        return len(self.pads) > 0
 
 
 @dataclass(frozen=True)
@@ -442,6 +459,32 @@ class InspectorSnapshot:
                 return pg
         return None
 
+    def build_symbol_preview(self) -> SymbolPreviewScene:
+        return build_symbol_preview_scene(
+            mpn=self.mpn,
+            pins=self.pins,
+            category=self.category_label,
+            manufacturer=self.manufacturer,
+        )
+
+    def build_footprint_preview(self, pkg_index: int = 0) -> FootprintPreviewScene:
+        if not self.packages or pkg_index < 0 or pkg_index >= len(self.packages):
+            return build_footprint_preview_scene(
+                package_name=self.mpn,
+                pads=(),
+                body=None,
+                status="needs_review",
+            )
+        pkg = self.packages[pkg_index]
+        return build_footprint_preview_scene(
+            package_name=pkg.name,
+            pads=pkg.pads,
+            body=pkg.body_rect,
+            drawing_id=pkg.drawing_id,
+            status=pkg.effective_status,
+            open_checks=pkg.open_checks,
+        )
+
 
 def _normalize_verdict(raw: Any) -> str:
     s = str(raw or "").strip().lower()
@@ -463,6 +506,7 @@ def _format_body_dims(body: Any) -> Tuple[str, List[Tuple[str, str]]]:
         return "-", []
     dims: List[Tuple[str, str]] = []
     parts: List[str] = []
+    handled_keys = set()
     for key, label in (
         ("length_mm", "Body Length"),
         ("width_mm", "Body Width"),
@@ -472,19 +516,22 @@ def _format_body_dims(body: Any) -> Tuple[str, List[Tuple[str, str]]]:
         ("nominal_length_mm", "Body Length"),
         ("nominal_width_mm", "Body Width"),
     ):
+        handled_keys.add(key)
         val = body.get(key)
         if val is not None and str(val).strip() != "":
             sval = f"{_clean_num(val)} mm"
             if not any(d[0] == label for d in dims):
                 dims.append((label, sval))
     for k, v in body.items():
-        if v is None or isinstance(v, (dict, list)):
+        if k in handled_keys or v is None or isinstance(v, (dict, list)):
             continue
         lbl = str(k).replace("_", " ").strip().title()
-        if any(d[0].lower() == lbl.lower() for d in dims):
+        clean_lbl = lbl.replace(" Mm", "").strip()
+        if any(d[0].lower() == clean_lbl.lower() for d in dims):
             continue
-        unit = " mm" if k.endswith("_mm") else ""
-        dims.append((lbl.replace(" Mm", ""), f"{_clean_num(v)}{unit}"))
+        val_txt = _clean_num(v)
+        unit = " mm" if k.endswith("_mm") and not val_txt.lower().endswith("mm") else ""
+        dims.append((clean_lbl, f"{val_txt}{unit}"))
 
     l_v = body.get("length_mm") or body.get("nominal_length_mm")
     w_v = body.get("width_mm") or body.get("nominal_width_mm")
@@ -913,14 +960,43 @@ def normalize_inspector_snapshot(
         elif res["package_geometry"].get("package"):
             raw_pkgs = [res["package_geometry"]]
 
+    # Index any package-related verification bboxes or mechanical regions on pages
+    pkg_ver_bboxes: List[Tuple[Optional[int], Optional[BBoxNorm]]] = [
+        (v.page, v.bbox_norm)
+        for v in ver_items_out
+        if v.kind in ("package", "package_geometry", "two_terminal_package", "package_topology")
+        and v.bbox_norm is not None
+    ]
+    page_mech_bboxes: Dict[int, BBoxNorm] = {}
+    for pg in pages_out:
+        for reg in pg.regions:
+            rk = str(reg.get("kind") or "").strip().lower()
+            rtab = str(reg.get("tab") or "").strip().lower()
+            if rtab == "package" or rk in ("mechanical", "package", "land_pattern", "footprint"):
+                rb = normalize_bbox(reg.get("bbox_norm") or reg.get("bbox"))
+                if rb is not None and pg.page not in page_mech_bboxes:
+                    page_mech_bboxes[pg.page] = rb
+
     for pkg in raw_pkgs:
         if not isinstance(pkg, dict):
             continue
         body_summary, dims = _format_body_dims(pkg.get("body"))
-        pads = pkg.get("pads") if isinstance(pkg.get("pads"), list) else []
+        pads_raw = pkg.get("pads") if isinstance(pkg.get("pads"), list) else []
+        pkg_unit = str(pkg.get("unit") or "mm")
+        geom_pads = parse_raw_pads(pads_raw, unit=pkg_unit)
+        body_rect = parse_raw_body_rect(pkg.get("body"), geom_pads, unit=pkg_unit)
         open_checks = tuple(str(c) for c in (pkg.get("open_checks") or []) if c)
         pkg_name = str(pkg.get("name") or pkg.get("package") or "Package")
         pkg_drawing = str(pkg.get("drawing_id") or pkg.get("drawing_identifier") or "")
+        pkg_page = _int_or_none(pkg.get("page") or pkg.get("source_page"))
+        pkg_bbox = normalize_bbox(pkg.get("bbox_norm") or pkg.get("bbox"))
+        if pkg_bbox is None and pkg_page is not None:
+            for vp, vb in pkg_ver_bboxes:
+                if vp == pkg_page and vb is not None:
+                    pkg_bbox = vb
+                    break
+        if pkg_bbox is None and pkg_page is not None and pkg_page in page_mech_bboxes:
+            pkg_bbox = page_mech_bboxes[pkg_page]
         pkg_ov = _match_override(ov_index, "package", (pkg_drawing, pkg_name))
         pkgs_out.append(
             InspectorPackage(
@@ -928,15 +1004,18 @@ def normalize_inspector_snapshot(
                 drawing_id=pkg_drawing,
                 kind=str(pkg.get("kind") or "package_geometry"),
                 status=_normalize_verdict(pkg.get("status") or ("needs_review" if open_checks else "verified")),
-                page=_int_or_none(pkg.get("page")),
+                page=pkg_page,
                 crop_asset_url=str(pkg.get("crop_asset_url") or ""),
-                terminal_count=_int_or_none(pkg.get("terminal_count")) or (len(pads) if pads else None),
-                pad_count=len(pads),
+                terminal_count=_int_or_none(pkg.get("terminal_count")) or (len(pads_raw) if pads_raw else None),
+                pad_count=len(pads_raw),
                 body_summary=body_summary,
                 dimensions=tuple(dims),
                 open_checks=open_checks,
                 note=str(pkg.get("note") or ""),
                 org_override=pkg_ov,
+                pads=geom_pads,
+                body_rect=body_rect,
+                bbox_norm=pkg_bbox,
             )
         )
 

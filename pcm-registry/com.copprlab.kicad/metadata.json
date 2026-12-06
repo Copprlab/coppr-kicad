@@ -38,10 +38,10 @@
       "version": "1.2.0",
       "status": "stable",
       "kicad_version": "8.0",
-      "download_sha256": "7d54b564ade7279cdda3dae075258762c9c7c7239f50aa47ff77c66bb681ff26",
-      "download_size": 95019,
+      "download_sha256": "f161ec0a284c50442dc8febd5537fd4716670b9e2e36250c1e801a07e35705ab",
+      "download_size": 111045,
       "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.0/coppr-kicad-1.2.0-pcm.zip",
-      "install_size": 358917
+      "install_size": 426420
     },
     {
       "version": "1.1.0",

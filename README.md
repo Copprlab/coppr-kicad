@@ -13,7 +13,7 @@
 2. **Parse Datasheet & Optional Split-Pane Inspector**
    - Upload a local PDF datasheet (up to 40 MB) or submit a manufacturer datasheet URL to `https://api.copprlab.com` (`POST /v1/jobs`).
    - Track live 5-stage pipeline progress (`ingest` -> `extract || figures` -> `verify` -> `package_geometry`), `$0.00` cached hits (`Coppr Cloud` / `Parse Cache`), and model-free parse cost (`GET /v1/jobs/{id}`, `/live`, `/cost`).
-   - Click **Inspect Datasheet & Verification...** to open an optional Playground-style split-pane inspector: view real rendered datasheet pages on the left with live copper bounding-box citation highlights, browse Specs, Pinout, 481-Check Verification evidence/formulas, Package & Footprint draft guards, and Orderables on the right, trigger **Re-verify Unverified** (`POST /v1/jobs/{id}/reverify`), or jump straight to **Open in Playground** in your browser.
+   - Click **Inspect Datasheet & Verification...** to open an optional Playground-style split-pane inspector: view real rendered datasheet pages on the left with live copper bounding-box citation highlights, browse Specs, Pinout (with live interactive symbol preview), 481-Check Verification evidence/formulas (with **Org-Scoped Part Overrides** and **Copy for AI Agent** handoff), **Side-by-Side Generated KiCad Symbol & PCB Footprint visual previews** in **Package & Footprint**, and Orderables on the right, trigger **Re-verify Unverified** (`POST /v1/jobs/{id}/reverify`), or jump straight to **Open in Playground** in your browser.
    - Import finished exports (`GET /v1/jobs/{id}/export`) directly into `<project>/coppr.kicad_sym`, `<project>/coppr.pretty/`, and `<project>/coppr_parts/<mpn>/`, and place imported footprints onto the open board in `pcbnew`.
 
 3. **Pre-Fab Triage & Cloud PCB Review**
@@ -51,6 +51,9 @@ Captured directly from **KiCad 10.0.8** and `wxPython 4.2.3`:
 
 ### Optional Split-Pane Datasheet & Verification Inspector
 ![Coppr for KiCad split-pane Datasheet and Verification Inspector with live copper bounding-box highlight](docs/screenshots/05-datasheet-inspector.png)
+
+### Live Symbol & PCB Footprint Preview vs. Datasheet Drawing
+![Coppr for KiCad side-by-side generated KiCad Symbol and PCB Footprint preview next to highlighted TI LMR16030 DDA0008B land pattern datasheet page](docs/screenshots/06-symbol-footprint-vs-datasheet.png)
 
 ## Installation
 
