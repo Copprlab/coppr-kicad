@@ -19,7 +19,7 @@
 3. **Pre-Fab Triage & Cloud PCB Review**
    - **Pre-Review Confirmation Dialog:** Detects unsaved PCB changes (`Save PCB & Run Review`), reminds you to save `eeschema`, disambiguates multi-board repositories and competing BOM CSV variants (or schematic/PCB DNP flags only), and previews the exact file list and total size before uploading or running locally.
    - Choose between three review modes directly inside Tab 3:
-     - **Coppr Cloud (Full)** *(default when an API key is configured — zero local CLI required!)*: safely packages your KiCad project (strictly excluding `.git`, backups, caches, and `.env`/credentials), runs full Coppr PCB Review on `https://api.copprlab.com` (`POST /v1/reviews`), streams live progress, and generates a private hosted Coppr Page report.
+     - **Coppr Cloud (Full)** *(default when you are signed in or an API key is configured — zero local CLI required!)*: safely packages your KiCad project (strictly excluding `.git`, backups, caches, and `.env`/credentials), runs full Coppr PCB Review on `https://api.copprlab.com` (`POST /v1/reviews`), streams live progress, and generates a private hosted Coppr Page report.
      - **Coppr Cloud (Fast Deterministic)**: fast deterministic cloud review without LLM synthesis (`mode="deterministic"`).
      - **Local CLI (Offline)**: invokes local `copper review-kicad` or `copper prefab-triage` without modifying board files.
    - Inspect verdict (`SHIP`, `FIX BEFORE FAB`, `DO NOT FAB`) and 4-tier source-cited findings with measured vs. limit evidence, board coordinates (`x, y, layer`), and recommended fixes:
@@ -73,15 +73,17 @@ See [docs/KICAD_PCM_SUBMISSION.md](docs/KICAD_PCM_SUBMISSION.md) for the officia
 ### Option 3 — Manual Development Install
 Copy or symlink `plugins/` into your KiCad 3rd-party/scripting plugins directory (see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
 
-## Configuration & API Keys
+## Configuration: Sign in with Coppr, or an API Key
 
-1. Create an API key (`cpr_...`) in the Coppr Developer Console at <https://copprlab.com/console>.
-   - `parts:read` scope enables **Cloud Parts** lookups and category searches.
-   - `jobs:write` scope enables **Parse Datasheet** jobs and **Cloud PCB Reviews**.
-2. In **Coppr for KiCad**, click **Settings...**, paste your API key, and click **Test Connection**.
-3. Configuration is stored strictly in your user profile directory with owner-only permissions (`0600` on POSIX) and is **never** written into KiCad project folders:
-   - **Windows:** `%APPDATA%\coppr-kicad\config.json`
-   - **Linux / macOS:** `~/.config/coppr-kicad/config.json`
+Open **Settings...** and choose how the plugin connects. Both options reach every feature (parts, parse jobs, Cloud PCB Reviews).
+
+- **Sign in with Coppr** — click **Sign in with Coppr**; your browser opens the Coppr sign-in page (email and password, or Google), served by the plugin on `127.0.0.1` for this one sign-in. The session is renewed automatically; the badge shows the signed-in email and the organization that is billed (your default organization, or your only one). **Sign out** ends the session on this computer.
+  - Already signed in with the Coppr CLI or Desktop (`copper login`)? Click **Use my Coppr Desktop / CLI sign-in** to reuse it. The plugin keeps that sign-in's renewed tokens in the same file, so the CLI stays signed in; signing the plugin out never signs the CLI out.
+- **API key** — create a key (`cpr_...`) in the Coppr Developer Console at <https://copprlab.com/console> (`parts:read` for **Cloud Parts**, `jobs:write` for **Parse Datasheet** and **Cloud PCB Reviews**), paste it, and click **Test Connection**.
+
+Configuration and the plugin's session are stored strictly in your user profile directory with owner-only permissions (`0600` on POSIX) and are **never** written into KiCad project folders:
+- **Windows:** `%APPDATA%\coppr-kicad\config.json` (and `session.json` beside it)
+- **Linux / macOS:** `~/.config/coppr-kicad/config.json` (and `session.json` beside it)
 
 ## License
 

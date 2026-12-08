@@ -2,7 +2,9 @@
 
 Secrets (such as the Coppr API key) are stored strictly in the user's OS
 configuration directory with owner-only permissions on POSIX (0600) and are
-never written into KiCad project directories.
+never written into KiCad project directories. A "Sign in with Coppr" session
+lives in its own file beside this one (``auth.py``); ``auth_mode`` says which
+credential the plugin presents: ``api_key`` or ``session``.
 """
 from __future__ import annotations
 
@@ -20,6 +22,9 @@ from .version import DEFAULT_API_URL, DEFAULT_LIB_NAME
 ENV_CONFIG_PATH = "COPPR_KICAD_CONFIG_PATH"
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _LIB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+AUTH_MODE_API_KEY = "api_key"
+AUTH_MODE_SESSION = "session"
+AUTH_MODES = (AUTH_MODE_API_KEY, AUTH_MODE_SESSION)
 
 
 class ConfigError(ValueError):
@@ -33,11 +38,13 @@ class CopprConfig:
     copper_cli_path: str = ""
     default_lib_name: str = DEFAULT_LIB_NAME
     request_timeout_s: float = 30.0
+    auth_mode: str = AUTH_MODE_API_KEY
 
     def to_dict(self) -> dict:
         return {
             "api_url": self.api_url,
             "api_key": self.api_key,
+            "auth_mode": normalize_auth_mode(self.auth_mode),
             "copper_cli_path": self.copper_cli_path,
             "default_lib_name": self.default_lib_name,
             "request_timeout_s": self.request_timeout_s,
@@ -48,6 +55,7 @@ class CopprConfig:
         return {
             "api_url": self.api_url,
             "api_key": mask_api_key(self.api_key),
+            "auth_mode": normalize_auth_mode(self.auth_mode),
             "copper_cli_path": self.copper_cli_path,
             "default_lib_name": self.default_lib_name,
             "request_timeout_s": self.request_timeout_s,
@@ -81,6 +89,12 @@ def validate_api_url(url: str) -> str:
     if parsed.query or parsed.fragment:
         raise ConfigError("API URL must be a base origin/path without query or fragment.")
     return raw.rstrip("/")
+
+
+def normalize_auth_mode(mode: object) -> str:
+    """``session`` or ``api_key``; anything else (an older file has none) is ``api_key``."""
+    value = str(mode or "").strip().lower()
+    return value if value in AUTH_MODES else AUTH_MODE_API_KEY
 
 
 def validate_lib_name(name: str) -> str:
@@ -160,6 +174,7 @@ def load_config(path: Optional[Path] = None, *, strict: bool = False) -> CopprCo
         copper_cli_path=str(raw.get("copper_cli_path") or "").strip(),
         default_lib_name=lib_name,
         request_timeout_s=timeout,
+        auth_mode=normalize_auth_mode(raw.get("auth_mode")),
     )
 
 
@@ -171,6 +186,7 @@ def save_config(cfg: CopprConfig, path: Optional[Path] = None) -> Path:
         copper_cli_path=(cfg.copper_cli_path or "").strip(),
         default_lib_name=validate_lib_name(cfg.default_lib_name),
         request_timeout_s=float(cfg.request_timeout_s) if cfg.request_timeout_s > 0 else 30.0,
+        auth_mode=normalize_auth_mode(cfg.auth_mode),
     )
     target = Path(path) if path is not None else default_config_path()
     existed_dir = target.parent.is_dir()

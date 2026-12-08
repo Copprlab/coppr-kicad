@@ -15,6 +15,8 @@ coppr-kicad/
 │       ├── version.py           # Version and constants
 │       ├── config.py            # User config storage (0600 POSIX / %APPDATA% Windows)
 │       ├── api.py               # Pure-stdlib Coppr API client (api.copprlab.com)
+│       ├── auth.py              # Sign in with Coppr: loopback sign-in, token renewal, organization
+│       ├── signin_page.py       # The Coppr sign-in page (verbatim from the engine) served on 127.0.0.1
 │       ├── kicad_sym.py         # KiCad 8/9/10 .kicad_sym generator, merger, lib-tables
 │       ├── importer.py          # Cloud part & export zip importer (with zip-slip guards)
 │       ├── pcb_bridge.py        # Safe pcbnew wrapper (board dir, placement, refdes focus)

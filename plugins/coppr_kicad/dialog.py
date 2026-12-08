@@ -12,11 +12,13 @@ from typing import Any, Callable, Dict, List, Optional
 
 from . import pcb_bridge
 from .api import CopprApiClient, CopprApiError, format_cache_source, is_cached_job, playground_run_url
+from .auth import AuthError, CopprSession, SessionStatus, SignInCancelled, connection_label, has_cloud_credential
 from .config import (
+    AUTH_MODE_API_KEY,
+    AUTH_MODE_SESSION,
     ConfigError,
     CopprConfig,
     load_config,
-    mask_api_key,
     save_config,
     validate_api_url,
     validate_lib_name,
@@ -241,17 +243,26 @@ def format_finding_details(finding: TriageFinding) -> str:
 if wx is not None:
 
     class SettingsDialog(wx.Dialog):
-        """Configuration dialog for API URL, masked API key, library name, and Coppr CLI path."""
+        """Configuration dialog: how to connect (Sign in with Coppr, or a cpr_ API key), API URL, library name,
+        and Coppr CLI path."""
 
-        def __init__(self, parent: Optional[wx.Window], config: CopprConfig) -> None:
+        def __init__(
+            self,
+            parent: Optional[wx.Window],
+            config: CopprConfig,
+            config_path: Optional[Path] = None,
+        ) -> None:
             super().__init__(
                 parent,
                 title=f"{PLUGIN_NAME} — Settings",
                 style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
-                size=(660, 495),
+                size=(700, 600),
             )
-            self.SetMinSize((580, 455))
+            self.SetMinSize((620, 560))
             self._config = config
+            self._config_path = config_path
+            self._session = CopprSession(config_path)
+            self._sign_in_cancel: Optional[threading.Event] = None
             self._closed = False
             self.Bind(wx.EVT_CLOSE, self._on_close)
 
@@ -288,6 +299,40 @@ if wx is not None:
             self._url_ctrl = wx.TextCtrl(card, value=config.api_url or DEFAULT_API_URL)
             self._url_ctrl.SetFont(make_font(self._url_ctrl.GetFont(), mono=True))
             grid.Add(self._url_ctrl, 1, wx.EXPAND)
+
+            # How to connect: a Coppr account sign-in, or an API key (equal options)
+            grid.Add(_lbl("Connect with"), 0, wx.ALIGN_CENTER_VERTICAL)
+            mode_row = wx.BoxSizer(wx.HORIZONTAL)
+            self._mode_session = wx.RadioButton(card, label="Coppr account (Sign in with Coppr)", style=wx.RB_GROUP)
+            self._mode_key = wx.RadioButton(card, label="API key (cpr_...)")
+            for rb in (self._mode_session, self._mode_key):
+                rb.SetForegroundColour(colour("ink"))
+                rb.Bind(wx.EVT_RADIOBUTTON, self._on_mode_changed)
+                mode_row.Add(rb, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 16)
+            if config.auth_mode == AUTH_MODE_SESSION:
+                self._mode_session.SetValue(True)
+            else:
+                self._mode_key.SetValue(True)
+            grid.Add(mode_row, 1, wx.EXPAND)
+
+            # Coppr account: signed-in badge (email · organization) + Sign in / reuse / Sign out
+            grid.Add(_lbl("Coppr Account"), 0, wx.ALIGN_CENTER_VERTICAL)
+            account_col = wx.BoxSizer(wx.VERTICAL)
+            self._account_lbl = wx.StaticText(card, label="")
+            self._account_lbl.SetFont(make_font(self._account_lbl.GetFont(), bold=True))
+            account_col.Add(self._account_lbl, 0, wx.BOTTOM, 6)
+            account_btns = wx.BoxSizer(wx.HORIZONTAL)
+            self._sign_in_btn = style_primary_button(wx.Button(card, label="Sign in with Coppr"))
+            self._sign_in_btn.Bind(wx.EVT_BUTTON, self._on_sign_in)
+            self._reuse_btn = wx.Button(card, label="Use my Coppr Desktop / CLI sign-in")
+            self._reuse_btn.Bind(wx.EVT_BUTTON, self._on_use_copper_login)
+            self._sign_out_btn = wx.Button(card, label="Sign out")
+            self._sign_out_btn.Bind(wx.EVT_BUTTON, self._on_sign_out)
+            account_btns.Add(self._sign_in_btn, 0, wx.RIGHT, 8)
+            account_btns.Add(self._reuse_btn, 0, wx.RIGHT, 8)
+            account_btns.Add(self._sign_out_btn, 0)
+            account_col.Add(account_btns, 0)
+            grid.Add(account_col, 1, wx.EXPAND)
 
             # API Key (masked + show toggle)
             grid.Add(_lbl("API Key (cpr_...)"), 0, wx.ALIGN_CENTER_VERTICAL)
@@ -363,6 +408,7 @@ if wx is not None:
             card.SetSizer(card_sizer)
             root.Add(card, 0, wx.EXPAND | wx.ALL, 12)
             root.AddStretchSpacer(1)
+            self._refresh_account()
 
             # OK / Cancel
             btns = wx.StdDialogButtonSizer()
@@ -380,7 +426,107 @@ if wx is not None:
 
         def _on_close(self, event: Any) -> None:
             self._closed = True
+            if self._sign_in_cancel is not None:
+                self._sign_in_cancel.set()
             event.Skip()
+
+        # -- Coppr account ------------------------------------------------------------------------------
+
+        def _selected_auth_mode(self) -> str:
+            return AUTH_MODE_SESSION if self._mode_session.GetValue() else AUTH_MODE_API_KEY
+
+        def _on_mode_changed(self, _event: Any) -> None:
+            self._refresh_account()
+
+        def _refresh_account(self, status: Optional[SessionStatus] = None, note: str = "") -> None:
+            if self._closed or not self:
+                return
+            status = status or self._session.status()
+            waiting = self._sign_in_cancel is not None
+            if status.signed_in:
+                text = f"Signed in · {status.badge}"
+                tone = "green_fg" if status.organization_id else "bronze_fg"
+            else:
+                text = "Not signed in" + (f" — {status.message}" if status.message else "")
+                tone = "muted"
+            if status.signed_in and status.message:
+                text += f" — {status.message}"
+            if note:
+                text = note
+                tone = "bronze_fg"
+            self._account_lbl.SetForegroundColour(colour(tone))
+            self._account_lbl.SetLabel(escape_wx_label(text))
+            self._sign_in_btn.SetLabel("Cancel sign-in" if waiting else "Sign in with Coppr")
+            self._reuse_btn.Show(not waiting and not status.signed_in and self._session.copper_login_available())
+            self._sign_out_btn.Show(status.signed_in and not waiting)
+            self._key_masked.Enable(self._selected_auth_mode() == AUTH_MODE_API_KEY)
+            self._key_plain.Enable(self._selected_auth_mode() == AUTH_MODE_API_KEY)
+            self._account_lbl.GetParent().Layout()
+
+        def _on_sign_in(self, _event: Any) -> None:
+            if self._sign_in_cancel is not None:
+                self._sign_in_cancel.set()
+                return
+            cancel = threading.Event()
+            self._sign_in_cancel = cancel
+            self._refresh_account(note="Finish signing in in your browser…")
+            session = self._session
+
+            def worker() -> None:
+                try:
+                    status = session.sign_in_with_browser(cancel=cancel)
+                    wx.CallAfter(self._finish_account_action, status, "", True)
+                except SignInCancelled:
+                    wx.CallAfter(self._finish_account_action, None, "", False)
+                except AuthError as exc:
+                    wx.CallAfter(self._finish_account_action, None, str(exc), False)
+                except Exception as exc:  # noqa: BLE001
+                    wx.CallAfter(self._finish_account_action, None, f"Sign-in failed: {type(exc).__name__}", False)
+
+            threading.Thread(target=worker, daemon=True, name="coppr-sign-in").start()
+
+        def _on_use_copper_login(self, _event: Any) -> None:
+            self._reuse_btn.Disable()
+            session = self._session
+
+            def worker() -> None:
+                try:
+                    status = session.use_copper_login()
+                    wx.CallAfter(self._finish_account_action, status, "", True)
+                except AuthError as exc:
+                    wx.CallAfter(self._finish_account_action, None, str(exc), False)
+                except Exception as exc:  # noqa: BLE001
+                    wx.CallAfter(self._finish_account_action, None, f"Could not use that sign-in: {type(exc).__name__}", False)
+
+            threading.Thread(target=worker, daemon=True, name="coppr-reuse-sign-in").start()
+
+        def _on_sign_out(self, _event: Any) -> None:
+            self._sign_out_btn.Disable()
+            session = self._session
+
+            def worker() -> None:    # the server sign-out is a network call: never on the UI thread
+                try:
+                    warning = session.sign_out() or ""
+                except Exception as exc:  # noqa: BLE001
+                    warning = f"Sign-out failed: {type(exc).__name__}"
+                wx.CallAfter(self._finish_sign_out, warning)
+
+            threading.Thread(target=worker, daemon=True, name="coppr-sign-out").start()
+
+        def _finish_sign_out(self, warning: str) -> None:
+            if self._closed or not self:
+                return
+            self._sign_out_btn.Enable()
+            self._refresh_account(note=warning)
+
+        def _finish_account_action(self, status: Optional[SessionStatus], error: str, signed_in: bool) -> None:
+            self._sign_in_cancel = None
+            if self._closed or not self:
+                return
+            self._reuse_btn.Enable()
+            if signed_in:
+                self._mode_session.SetValue(True)
+            self._refresh_account(status, note=error)
 
         def _current_api_key(self) -> str:
             if self._show_key_cb.GetValue():
@@ -411,6 +557,7 @@ if wx is not None:
                 copper_cli_path=self._cli_ctrl.GetValue().strip(),
                 default_lib_name=validate_lib_name(self._lib_ctrl.GetValue()),
                 request_timeout_s=self._config.request_timeout_s,
+                auth_mode=self._selected_auth_mode(),
             )
 
         def _on_test_connection(self, _event: Any) -> None:
@@ -427,7 +574,9 @@ if wx is not None:
             def worker() -> None:
                 ok = False
                 try:
-                    res = CopprApiClient.from_config(draft, max_retries=0).test_connection()
+                    res = CopprApiClient.from_config(
+                        draft, config_path=self._config_path, max_retries=0
+                    ).test_connection()
                     msg = str(res.get("message") or "Connected.")
                     ok = bool(res.get("ok", True))
                 except CopprApiError as exc:
@@ -452,6 +601,8 @@ if wx is not None:
             except ConfigError as exc:
                 wx.MessageBox(str(exc), "Invalid Settings", wx.OK | wx.ICON_WARNING, parent=self)
                 return
+            if self._sign_in_cancel is not None:
+                self._sign_in_cancel.set()
             self._closed = True
             self.EndModal(wx.ID_OK)
 
@@ -913,7 +1064,10 @@ if wx is not None:
             threading.Thread(target=_worker, daemon=True, name=f"coppr-{name}").start()
 
         def _api_client(self) -> CopprApiClient:
-            return CopprApiClient.from_config(self._config)
+            return CopprApiClient.from_config(self._config, config_path=self._config_path)
+
+        def _has_cloud_credential(self) -> bool:
+            return has_cloud_credential(self._config.auth_mode, self._config.api_key, self._config_path)
 
         def _resolve_project_dir(self, prompt_if_missing: bool = True) -> Optional[Path]:
             proj = pcb_bridge.get_project_dir(self._board)
@@ -1001,18 +1155,12 @@ if wx is not None:
                 self._project_pill.set_text(f"Project: {proj.name}")
             else:
                 self._project_pill.set_text("Project: none open")
-            if self._config.api_key:
-                self._conn_pill.set_text(
-                    f"● Connected · {mask_api_key(self._config.api_key)}",
-                    bg_name="dark_green_bg",
-                    fg_name="dark_green_fg",
-                )
+            status = CopprSession(self._config_path).status() if self._config.auth_mode == AUTH_MODE_SESSION else None
+            label, connected = connection_label(self._config.auth_mode, self._config.api_key, status)
+            if connected:
+                self._conn_pill.set_text(label, bg_name="dark_green_bg", fg_name="dark_green_fg")
             else:
-                self._conn_pill.set_text(
-                    "● Not configured",
-                    bg_name="dark_amber_bg",
-                    fg_name="dark_amber_fg",
-                )
+                self._conn_pill.set_text(label, bg_name="dark_amber_bg", fg_name="dark_amber_fg")
 
         # -- Tab 1: Cloud Parts -----------------------------------------------
 
@@ -1916,7 +2064,7 @@ if wx is not None:
             return tab
 
         def _select_default_review_mode(self) -> None:
-            if self._config.api_key:
+            if self._has_cloud_credential():
                 self._review_mode_choice.SetSelection(0)  # Coppr Cloud (Full)
             elif discover_copper_cli(self._config.copper_cli_path) is not None:
                 self._review_mode_choice.SetSelection(2)  # Local CLI (Offline)
@@ -1936,7 +2084,7 @@ if wx is not None:
             mode = self._selected_review_mode()
             if mode in ("cloud_full", "cloud_deterministic"):
                 label = "Full AI + Deterministic" if mode == "cloud_full" else "Fast Deterministic"
-                if self._config.api_key:
+                if self._has_cloud_credential():
                     self._cli_status_lbl.SetForegroundColour(colour("green_fg"))
                     self._cli_status_lbl.SetLabel(
                         escape_wx_label(f"Coppr Cloud PCB Review ({label}) ready — no local CLI required.")
@@ -1944,7 +2092,7 @@ if wx is not None:
                 else:
                     self._cli_status_lbl.SetForegroundColour(colour("bronze_fg"))
                     self._cli_status_lbl.SetLabel(
-                        "Coppr Cloud PCB Review requires an API key — configure one in Settings..."
+                        "Coppr Cloud PCB Review needs a Coppr sign-in or an API key — see Settings..."
                     )
                 return
             cli = discover_copper_cli(self._config.copper_cli_path)
@@ -2048,9 +2196,9 @@ if wx is not None:
             if proj_dir is None:
                 return
             mode = self._selected_review_mode()
-            if mode in ("cloud_full", "cloud_deterministic") and not self._config.api_key:
+            if mode in ("cloud_full", "cloud_deterministic") and not self._has_cloud_credential():
                 wx.MessageBox(
-                    f"Configure a Coppr API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
+                    f"Sign in with Coppr or add an API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
                     PLUGIN_NAME,
                     wx.OK | wx.ICON_INFORMATION,
                     parent=self,
@@ -2149,9 +2297,9 @@ if wx is not None:
             selected_bom: Optional[Path] = None,
             include_boms: bool = True,
         ) -> None:
-            if not self._config.api_key:
+            if not self._has_cloud_credential():
                 wx.MessageBox(
-                    f"Configure a Coppr API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
+                    f"Sign in with Coppr or add an API key in Settings... to run Cloud PCB Reviews ({CONSOLE_URL}).",
                     PLUGIN_NAME,
                     wx.OK | wx.ICON_INFORMATION,
                     parent=self,
@@ -2298,9 +2446,14 @@ if wx is not None:
         # -- Settings ---------------------------------------------------------
 
         def _on_open_settings(self, _event: Any) -> None:
-            with SettingsDialog(self, self._config) as dlg:
-                if dlg.ShowModal() == wx.ID_OK:
-                    had_key = bool(self._config.api_key)
+            with SettingsDialog(self, self._config, self._config_path) as dlg:
+                result = dlg.ShowModal()
+                if result != wx.ID_OK:
+                    # a sign-in or sign-out in Settings takes effect at once, even when the dialog is cancelled
+                    self._refresh_header_status()
+                    self._refresh_cli_status()
+                if result == wx.ID_OK:
+                    had_key = self._has_cloud_credential()
                     self._config = dlg.updated_config
                     try:
                         save_config(self._config, self._config_path)
@@ -2313,7 +2466,7 @@ if wx is not None:
                         )
                         return
                     self._refresh_header_status()
-                    if not had_key and self._config.api_key:
+                    if not had_key and self._has_cloud_credential():
                         self._select_default_review_mode()
                     else:
                         self._refresh_cli_status()

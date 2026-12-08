@@ -22,6 +22,10 @@ Matches the live routes and schemas of https://api.copprlab.com:
   - GET  /v1/reviews
   - GET  /v1/reviews/{review_id}
   - GET  /v1/reviews/{review_id}/result
+
+Every authenticated call presents either a Coppr API key (``Authorization: Bearer cpr_...``) or, signed in
+with Coppr, the session's access token plus the billed organization (``X-Coppr-Organization``); a session
+token is renewed before it expires and once more after a 401.
 """
 from __future__ import annotations
 
@@ -38,7 +42,7 @@ import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import CopprConfig, validate_api_url
+from .config import AUTH_MODE_SESSION, CopprConfig, validate_api_url
 from .version import CONSOLE_URL, DEFAULT_API_URL, MAX_PDF_BYTES, MAX_REVIEW_ZIP_BYTES, __version__
 
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
@@ -210,6 +214,13 @@ def _friendly_error(
             f"Add credits at {CONSOLE_URL}."
         )
     if status_code == 403 or reason in ("insufficient_scope", "organization_required"):
+        if reason == "not_a_member":
+            return (
+                "Your Coppr account is not a member of the organization this request named. "
+                f"Check your organizations at {CONSOLE_URL} and sign in again in Settings."
+            )
+        if reason == "user_disabled":
+            return f"This Coppr account is disabled. Contact support via {CONSOLE_URL}."
         if reason == "organization_required":
             return (
                 "Private organization overrides require an organization-scoped Coppr API key. "
@@ -296,16 +307,34 @@ class CopprApiClient:
         max_retries: int = 2,
         retry_backoff_s: float = 0.4,
         ssl_context: Optional[ssl.SSLContext] = None,
+        session: Optional[Any] = None,
     ) -> None:
         self.base_url = validate_api_url(base_url)
         self.api_key = (api_key or "").strip()
+        # a signed-in Coppr session (auth.CopprSession or the same shape): used instead of the API key
+        self.session = session
         self.timeout_s = float(timeout_s)
         self.max_retries = max(0, int(max_retries))
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._ssl_context = ssl_context
 
     @classmethod
-    def from_config(cls, cfg: CopprConfig, **kwargs: Any) -> "CopprApiClient":
+    def from_config(
+        cls,
+        cfg: CopprConfig,
+        *,
+        config_path: Optional[Path] = None,
+        session: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> "CopprApiClient":
+        """A client for the configured credential: the API key, or (``auth_mode == "session"``) the Coppr
+        sign-in stored beside the config file at ``config_path``."""
+        if cfg.auth_mode == AUTH_MODE_SESSION:
+            if session is None:
+                from .auth import CopprSession  # noqa: PLC0415 - only session mode needs it
+
+                session = CopprSession(config_path)
+            return cls(base_url=cfg.api_url, api_key="", timeout_s=cfg.request_timeout_s, session=session, **kwargs)
         return cls(
             base_url=cfg.api_url,
             api_key=cfg.api_key,
@@ -313,7 +342,42 @@ class CopprApiClient:
             **kwargs,
         )
 
+    @property
+    def has_credentials(self) -> bool:
+        """A key is configured, or the session is signed in."""
+        if self.session is not None:
+            return bool(self.session.signed_in)
+        return bool(self.api_key)
+
+    def _session_token(self) -> str:
+        from .auth import AuthError, SessionExpired  # noqa: PLC0415
+
+        try:
+            return self.session.access_token()
+        except SessionExpired as exc:
+            raise CopprApiError(str(exc), status_code=401, reason="session_expired", detail=str(exc)) from None
+        except AuthError as exc:
+            raise CopprApiError(str(exc), status_code=0, reason="network_error", detail=str(exc)) from None
+
+    def _auth_headers(self, token: Optional[str]) -> Dict[str, str]:
+        if self.session is not None:
+            headers = {"Authorization": f"Bearer {token}"}
+            org = self.session.organization_id
+            if org:
+                headers["X-Coppr-Organization"] = str(org)
+            return headers
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
     def _require_key(self) -> None:
+        if self.session is not None:
+            if not self.session.signed_in:
+                raise CopprApiError(
+                    "Not signed in to Coppr. Sign in (or paste an API key) in Settings.",
+                    status_code=401,
+                    reason="session_expired",
+                    detail="not signed in",
+                )
+            return
         if not self.api_key:
             raise CopprApiError(
                 f"No Coppr API key configured. Get a key at {CONSOLE_URL} and add it in Settings.",
@@ -357,8 +421,9 @@ class CopprApiClient:
             "User-Agent": f"coppr-kicad/{__version__}",
             "Accept": accept,
         }
-        if auth and self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        token: Optional[str] = self._session_token() if (auth and self.session is not None) else None
+        if auth:
+            headers.update(self._auth_headers(token))
         if content_type:
             headers["Content-Type"] = content_type
         if body is not None:
@@ -372,8 +437,11 @@ class CopprApiClient:
         attempts = (self.max_retries + 1) if allow_retry else 1
         effective_timeout = self.timeout_s if timeout_s is None else float(timeout_s)
         last_error: Optional[CopprApiError] = None
+        renewed_after_401 = False
 
-        for attempt in range(attempts):
+        attempt = -1
+        while attempt + 1 < attempts:
+            attempt += 1
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(
@@ -388,6 +456,15 @@ class CopprApiClient:
                 resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
                 if allow_304 and status == 304:
                     return 304, resp_headers, b""
+                if status == 401 and auth and self.session is not None and not renewed_after_401:
+                    # one renewal after a refusal (the token may have been revoked or rotated elsewhere)
+                    renewed_after_401 = True
+                    fresh = self.session.refresh_after_401(token) if token else None
+                    if fresh and fresh != token:
+                        token = fresh
+                        headers.update(self._auth_headers(token))
+                        attempt -= 1    # the renewed call does not use up a retry
+                        continue
                 raw = b""
                 try:
                     raw = exc.read() or b""
@@ -411,6 +488,8 @@ class CopprApiClient:
                     retry_after = int(ra_header)
 
                 friendly = _friendly_error(status, reason, detail, retry_after)
+                if status == 401 and auth and self.session is not None:
+                    friendly = "Your Coppr sign-in has expired or was revoked. Sign in again in Settings."
                 last_error = CopprApiError(
                     friendly,
                     status_code=status,
@@ -468,10 +547,9 @@ class CopprApiClient:
             "scopes": [],
             "message": "",
         }
-        if not self.api_key:
-            result["message"] = (
-                f"Connected to Coppr API v{health.get('version', '?')} (no API key configured)."
-            )
+        if not self.has_credentials:
+            missing = "not signed in" if self.session is not None else "no API key configured"
+            result["message"] = f"Connected to Coppr API v{health.get('version', '?')} ({missing})."
             return result
 
         scopes: List[str] = []
