@@ -528,6 +528,40 @@ def plan_review_package(
                 continue
             candidates.append((resolved_f, rel_posix, size))
 
+    # A BOM the person selected from outside the board's folder (a JLC "factory files" folder, for
+    # example) is packaged beside the board, where the review looks for it. Without this it was shown
+    # as selected but never uploaded, and the review ran with no BOM.
+    if include_boms and chosen_bom is not None:
+        try:
+            chosen_bom.relative_to(scope_root)
+            inside = True
+        except ValueError:
+            inside = False
+        if not inside:
+            board_dir = resolved_target.parent.relative_to(scope_root).as_posix()
+            taken = {rel.lower() for _, rel, _ in candidates}
+
+            def beside_board(name: str) -> str:
+                return name if board_dir in ("", ".") else f"{board_dir}/{name}"
+
+            arcname = beside_board(chosen_bom.name)
+            if arcname.lower() in taken:
+                arcname = beside_board(f"selected_{chosen_bom.name}")
+            try:
+                bom_size = chosen_bom.stat().st_size
+            except OSError:
+                bom_size = -1
+            if chosen_bom.is_symlink() or _is_excluded_file(chosen_bom.name) or bom_size < 0:
+                skipped_excluded.append(f"{chosen_bom.name} (selected BOM could not be read)")
+            elif chosen_bom.suffix.lower() not in _ALLOWED_EXTS and chosen_bom.name.lower() not in _ALLOWED_EXACT_NAMES:
+                skipped_excluded.append(f"{chosen_bom.name} (selected BOM is not a supported file type)")
+            elif bom_size > max_file_bytes:
+                skipped_large.append(f"{chosen_bom.name} ({bom_size / (1024 * 1024):.1f} MB)")
+            elif arcname.lower() in taken:
+                skipped_excluded.append(f"{chosen_bom.name} (selected BOM name collides inside the package)")
+            else:
+                candidates.append((chosen_bom, arcname, bom_size))
+
     # Sort critical KiCad design files first, shallower paths first
     candidates.sort(key=lambda item: (_file_priority(item[0]), item[1].count("/"), item[1]))
 

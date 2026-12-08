@@ -389,5 +389,61 @@ class MultiBoardAndBomScopingTests(unittest.TestCase):
         self.assertEqual(review_mode_display_label("local_cli"), "Local CLI (Offline)")
 
 
+class OutsideSelectedBomTests(unittest.TestCase):
+    """A BOM selected from outside the board's folder is uploaded beside the board."""
+
+    def _layout(self, root: Path) -> dict:
+        board_dir = root / "2 Board design"
+        factory = root / "3 Factory files"
+        (board_dir / "lib").mkdir(parents=True)
+        factory.mkdir(parents=True)
+        pcb = board_dir / "ring.kicad_pcb"
+        pcb.write_text("(kicad_pcb (version 20260206))", encoding="utf-8")
+        (board_dir / "ring.kicad_pro").write_text("{}", encoding="utf-8")
+        (board_dir / "lib" / "part.kicad_mod").write_text("(footprint x)", encoding="utf-8")
+        bom = factory / "bom_jlc.csv"
+        bom.write_text("Comment,Designator,Footprint,LCSC Part #\n1u,C1,C_0402,C52923\n", encoding="utf-8")
+        return {"board_dir": board_dir, "pcb": pcb, "bom": bom}
+
+    def test_outside_bom_is_packaged_beside_the_board_with_plan_zip_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = self._layout(Path(tmp))
+            plan = plan_review_package(files["board_dir"], target_pcb=files["pcb"], selected_bom=files["bom"])
+            self.assertIn("bom_jlc.csv", plan["files"])
+            self.assertEqual(plan["selected_bom"], files["bom"].resolve())
+            zpath, summary = zip_kicad_project(files["board_dir"], target_pcb=files["pcb"], selected_bom=files["bom"])
+            try:
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    self.assertEqual(plan["files"], zf.namelist())
+                    self.assertEqual(zf.read("bom_jlc.csv"), files["bom"].read_bytes())
+                self.assertEqual(plan["file_count"], summary["file_count"])
+            finally:
+                zpath.unlink(missing_ok=True)
+
+    def test_outside_bom_is_left_out_when_boms_are_excluded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = self._layout(Path(tmp))
+            plan = plan_review_package(
+                files["board_dir"], target_pcb=files["pcb"], selected_bom=files["bom"], include_boms=False
+            )
+            self.assertNotIn("bom_jlc.csv", plan["files"])
+
+    def test_selected_outside_bom_replaces_a_same_named_unselected_variant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            files = self._layout(Path(tmp))
+            # Another BOM of the same name beside the board is an unselected variant: the upload
+            # carries the selected file's bytes under that name, never both.
+            (files["board_dir"] / "bom_jlc.csv").write_text(
+                "Comment,Designator,Footprint,LCSC Part #\nold,C9,C_0402,C1\n", encoding="utf-8"
+            )
+            zpath, _ = zip_kicad_project(files["board_dir"], target_pcb=files["pcb"], selected_bom=files["bom"])
+            try:
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    self.assertEqual(zf.namelist().count("bom_jlc.csv"), 1)
+                    self.assertEqual(zf.read("bom_jlc.csv"), files["bom"].read_bytes())
+            finally:
+                zpath.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main()
