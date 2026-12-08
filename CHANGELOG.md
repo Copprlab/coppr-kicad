@@ -2,6 +2,11 @@
 
 All notable changes to **Coppr for KiCad** (`com.copprlab.kicad`) are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Sign in with Coppr (beside the API key):** Settings offers a Coppr account sign-in as an equal option to a pasted `cpr_...` key. The browser loopback sign-in mirrors `copper login` (the Coppr sign-in page served on `127.0.0.1`, a single-use 128-bit state, same-origin `/callback`, a five-minute timeout); access tokens renew two minutes before expiry and once after a 401, with the rotated refresh token written back under a lock. A signed-in badge shows the email and billed organization (default, else only), sent as `X-Coppr-Organization` on every session call; **Sign out** ends the session on this computer. An existing Coppr CLI / Desktop sign-in (`~/.copper/credentials.json`) can be reused and is kept in the engine's exact format. New `auth_mode` config field (`api_key` | `session`); existing config files keep using their API key. Stdlib only.
+
 ## [1.2.1] - 2026-12-06
 
 ### Added
