@@ -56,6 +56,18 @@ except ImportError:  # pragma: no cover - exercised outside KiCad
     wx = None  # type: ignore[assignment]
 
 
+def format_inspector_package_tab_label(package_count: Optional[int] = None) -> str:
+    """Return a cross-platform wx.Notebook tab label for the Package / Footprint tab.
+
+    Uses '/' instead of '&' because wxWidgets differs across platforms and methods:
+    AddPage() parses '&' as a mnemonic on MSW and GTK3, whereas GTK3 SetPageText()
+    renders literal '&&' without unescaping.
+    """
+    if package_count is None:
+        return "Package / Footprint"
+    return f"Package / Footprint ({int(package_count)})"
+
+
 if wx is not None:
 
     class DatasheetPageCanvas(wx.ScrolledWindow):
@@ -1027,7 +1039,6 @@ if wx is not None:
             left_pane = self._build_viewer_pane(self._splitter)
             right_pane = self._build_workbench_pane(self._splitter)
             self._splitter.SplitVertically(left_pane, right_pane, sashPosition=585)
-            self._splitter.SetSashGravity(0.46)
             root.Add(self._splitter, 1, wx.EXPAND | wx.ALL, 10)
 
             # 3. Clean Footer Strip
@@ -1041,6 +1052,15 @@ if wx is not None:
             root.Add(footer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
             root_panel.SetSizer(root)
+            dlg_sizer = wx.BoxSizer(wx.VERTICAL)
+            dlg_sizer.Add(root_panel, 1, wx.EXPAND)
+            self.SetSizer(dlg_sizer)
+            # Lay out the dialog before setting initial sash position and gravity so
+            # wxSplitterWindow does not apply gravity to the initial expansion and
+            # crush the right workbench pane down to SetMinimumPaneSize().
+            self.Layout()
+            self._splitter.SetSashPosition(585)
+            self._splitter.SetSashGravity(0.46)
 
         def _header_subtitle(self, snap: InspectorSnapshot) -> str:
             bits = [b for b in (snap.manufacturer, f"Job {snap.job_id[:12]}" if snap.job_id else "", f"{snap.pages_count} pages" if snap.pages_count else "") if b]
@@ -1116,7 +1136,7 @@ if wx is not None:
             self._nb.AddPage(self._build_specs_tab(self._nb), "Specs")
             self._nb.AddPage(self._build_pinout_tab(self._nb), "Pinout")
             self._nb.AddPage(self._build_verification_tab(self._nb), "Verification (481 Checks)")
-            self._nb.AddPage(self._build_package_tab(self._nb), "Package & Footprint")
+            self._nb.AddPage(self._build_package_tab(self._nb), format_inspector_package_tab_label())
             self._nb.AddPage(self._build_orderables_tab(self._nb), "Orderables")
             self._nb.Bind(wx.EVT_NOTEBOOK_PAGE_CHANGED, self._on_tab_changed)
             vbox.Add(self._nb, 1, wx.EXPAND)
@@ -1456,7 +1476,7 @@ if wx is not None:
                 2,
                 f"Verification ({snap.verified_count}/{total_v})" if total_v else f"Verification ({len(snap.verification_items)})",
             )
-            self._nb.SetPageText(3, f"Package & Footprint ({len(snap.packages)})")
+            self._nb.SetPageText(3, format_inspector_package_tab_label(len(snap.packages)))
             self._nb.SetPageText(4, f"Orderables ({len(snap.orderables)})")
 
             # Populate Section choices for Specs tab

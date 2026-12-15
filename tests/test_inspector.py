@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import http.server
 import json
+import os
 import socketserver
+import sys
 import threading
 import unittest
 from pathlib import Path
@@ -20,6 +22,10 @@ from plugins.coppr_kicad.api import (
     validate_job_asset_path,
 )
 from plugins.coppr_kicad.dialog import format_cost_summary, format_job_progress
+from plugins.coppr_kicad.inspector_dialog import (
+    DatasheetInspectorDialog,
+    format_inspector_package_tab_label,
+)
 from plugins.coppr_kicad.inspector_model import (
     build_agent_handoff_prompt,
     canonical_override_target,
@@ -619,6 +625,78 @@ class InspectorAndApiV12Tests(unittest.TestCase):
         self.assertIn(".kicad_sym", prompt)
         self.assertIn(".kicad_mod", prompt)
         self.assertIn("Do NOT attempt to mutate global Coppr Cloud", prompt)
+
+    def test_inspector_package_tab_label_avoids_wx_mnemonic_ambiguity(self) -> None:
+        self.assertEqual(format_inspector_package_tab_label(), "Package / Footprint")
+        self.assertEqual(format_inspector_package_tab_label(0), "Package / Footprint (0)")
+        self.assertEqual(format_inspector_package_tab_label(2), "Package / Footprint (2)")
+        self.assertNotIn("&", format_inspector_package_tab_label(1))
+
+    def test_inspector_dialog_splitter_sash_and_tab_label_under_wx(self) -> None:
+        try:
+            import wx as real_wx  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("wxPython not installed in headless test environment")
+        if DatasheetInspectorDialog is None:
+            self.skipTest("DatasheetInspectorDialog unavailable without wxPython")
+        if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+            self.skipTest("No X11 DISPLAY available for wx GUI test")
+
+        created_app = False
+        app = real_wx.GetApp()
+        if app is None:
+            app = real_wx.App(False)
+            created_app = True
+        prev_assert_mode = app.GetAssertMode()
+        app.SetAssertMode(real_wx.APP_ASSERT_EXCEPTION)
+
+        live = _sample_live_snapshot()
+        # Keep page asset URLs blank so the test stays 100% offline.
+        live["pdf_pages"] = [
+            {"page": 4, "width": 920, "height": 1190, "image_asset_url": "", "regions": []},
+            {"page": 5, "width": 920, "height": 1190, "image_asset_url": "", "regions": []},
+        ]
+        insp = DatasheetInspectorDialog(
+            None,
+            api_client_factory=lambda: None,  # type: ignore[return-value]
+            job_id="job_9c4e1a2b8f01",
+            job_meta={"id": "job_9c4e1a2b8f01", "mpn": "TPS54331DR", "status": "succeeded"},
+            initial_live=live,
+        )
+        try:
+            # Initial open must honor the ~46%/54% split (~585 px left, >=600 px right workbench)
+            init_sash = insp._splitter.GetSashPosition()
+            init_w1 = insp._splitter.GetWindow1().GetSize().GetWidth()
+            init_w2 = insp._splitter.GetWindow2().GetSize().GetWidth()
+            self.assertGreaterEqual(init_sash, 540, f"Unexpected initial sash: {init_sash}")
+            self.assertLessEqual(init_sash, 620, f"Initial sash crushed right pane: {init_sash}")
+            self.assertGreaterEqual(init_w1, 540)
+            self.assertGreaterEqual(init_w2, 600, f"Right workbench pane crushed to {init_w2} px")
+
+            # Package / Footprint tab must render identically on MSW & GTK3 without '&' mnemonic quirks
+            pkg_tab_text = insp._nb.GetPageText(3)
+            self.assertEqual(pkg_tab_text, "Package / Footprint (1)")
+            self.assertNotIn("&", pkg_tab_text)
+
+            # Resizing the dialog should move the sash smoothly via SetSashGravity(0.46)
+            insp.SetSize((1500, 900))
+            insp.Layout()
+            grown_sash = insp._splitter.GetSashPosition()
+            grown_w2 = insp._splitter.GetWindow2().GetSize().GetWidth()
+            self.assertGreater(grown_sash, init_sash + 40)
+            self.assertGreaterEqual(grown_w2, 720)
+
+            insp.SetSize((1000, 700))
+            insp.Layout()
+            shrunk_sash = insp._splitter.GetSashPosition()
+            shrunk_w2 = insp._splitter.GetWindow2().GetSize().GetWidth()
+            self.assertLess(shrunk_sash, init_sash - 40)
+            self.assertGreaterEqual(shrunk_w2, 460)
+        finally:
+            insp.Destroy()
+            app.SetAssertMode(prev_assert_mode)
+            if created_app:
+                app.Destroy()
 
 
 if __name__ == "__main__":

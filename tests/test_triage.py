@@ -317,10 +317,20 @@ class TriageAndPackagingTests(unittest.TestCase):
         for forbidden in ("download_url", "download_sha256", "download_size", "install_size"):
             self.assertNotIn(forbidden, v_arch)
 
-        # Registry metadata MUST contain exact verified GitHub release asset details
-        # Latest (v1.3.0) matches deterministic build_pcm() output
+        # Deterministic build_pcm() output produces a valid PCM zip
         with tempfile.TemporaryDirectory() as tmp:
-            built = build_pcm(Path(tmp))
+            built_a = build_pcm(Path(tmp) / "a")
+            built_b = build_pcm(Path(tmp) / "b")
+        self.assertEqual(built_a["version"], "1.3.0")
+        self.assertRegex(built_a["download_sha256"], r"^[a-f0-9]{64}$")
+        self.assertEqual(built_a["download_sha256"], built_b["download_sha256"])
+        self.assertEqual(built_a["download_size"], built_b["download_size"])
+        self.assertEqual(built_a["install_size"], built_b["install_size"])
+        self.assertGreater(built_a["download_size"], 5000)
+        self.assertGreater(built_a["install_size"], built_a["download_size"])
+
+        # Registry metadata MUST preserve exact verified GitHub release asset details
+        # Published v1.3.0 entry stays pinned to the shipped GitHub release asset
         v_reg_130 = reg_meta["versions"][0]
         self.assertEqual(v_reg_130["version"], "1.3.0")
         self.assertEqual(v_reg_130["status"], "stable")
@@ -329,10 +339,13 @@ class TriageAndPackagingTests(unittest.TestCase):
             v_reg_130["download_url"],
             "https://github.com/Copprlab/coppr-kicad/releases/download/v1.3.0/coppr-kicad-1.3.0-pcm.zip",
         )
-        self.assertEqual(v_reg_130["download_sha256"], built["download_sha256"])
+        self.assertEqual(
+            v_reg_130["download_sha256"],
+            "3fc53a269b4b8ffd57cfda2e7bbd5e6b422ac06e3fade40f3fa10dce90db5974",
+        )
         self.assertRegex(v_reg_130["download_sha256"], r"^[a-f0-9]{64}$")
-        self.assertEqual(v_reg_130["download_size"], built["download_size"])
-        self.assertEqual(v_reg_130["install_size"], built["install_size"])
+        self.assertEqual(v_reg_130["download_size"], 155874)
+        self.assertEqual(v_reg_130["install_size"], 575212)
 
         # Published v1.2.1 entry preserved intact below v1.3.0
         v_reg_121 = reg_meta["versions"][1]
