@@ -1,0 +1,77 @@
+{
+  "$schema": "https://go.kicad.org/api/schemas/v1",
+  "identifier": "com.copprlab.kicad",
+  "name": "Coppr for KiCad",
+  "description": "Pull verified parts from Coppr Cloud, parse datasheets with 481 checks, place verified symbols and footprints, and run Cloud or local Pre-Fab PCB Reviews in KiCad 11+.",
+  "runtime": {
+    "type": "python",
+    "min_version": "3.11"
+  },
+  "actions": [
+    {
+      "identifier": "coppr-pcb",
+      "name": "Coppr for KiCad",
+      "description": "Open Coppr Cloud Parts, Datasheet Parser, and Pre-Fab PCB Review in PCB Editor",
+      "show-button": true,
+      "scopes": [
+        "pcb"
+      ],
+      "entrypoint": "ipc_pcb.py",
+      "icons-light": [
+        "icon.png"
+      ],
+      "icons-dark": [
+        "icon.png"
+      ]
+    },
+    {
+      "identifier": "coppr-schematic",
+      "name": "Coppr for KiCad",
+      "description": "Look up verified parts, parse datasheets, place verified schematic symbols, and cross-probe review findings in Schematic Editor",
+      "show-button": true,
+      "scopes": [
+        "schematic"
+      ],
+      "entrypoint": "ipc_schematic.py",
+      "icons-light": [
+        "icon.png"
+      ],
+      "icons-dark": [
+        "icon.png"
+      ]
+    },
+    {
+      "identifier": "coppr-project",
+      "name": "Coppr for KiCad",
+      "description": "Open Coppr Cloud Parts, Datasheet Parser, and Pre-Fab PCB Review from Project Manager",
+      "show-button": true,
+      "scopes": [
+        "project_manager"
+      ],
+      "entrypoint": "ipc_project.py",
+      "icons-light": [
+        "icon.png"
+      ],
+      "icons-dark": [
+        "icon.png"
+      ]
+    },
+    {
+      "identifier": "coppr-prefab-review",
+      "name": "Pre-Fab PCB Review (Coppr)",
+      "description": "Jump straight to Coppr Pre-Fab Triage to run a Cloud or local deterministic PCB review",
+      "show-button": false,
+      "scopes": [
+        "pcb",
+        "project_manager"
+      ],
+      "entrypoint": "ipc_review.py",
+      "icons-light": [
+        "icon.png"
+      ],
+      "icons-dark": [
+        "icon.png"
+      ]
+    }
+  ]
+}

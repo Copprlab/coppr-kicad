@@ -1,6 +1,8 @@
-"""Coppr for KiCad core package (zero third-party pip dependencies)."""
+"""Coppr for KiCad core package (KiCad 8/9/10 SWIG + KiCad 11+ IPC API)."""
 from __future__ import annotations
 
+from .backend import KiCadBackend, SwigBackend, create_backend
+from .ipc_bridge import IpcBackend
 from .version import (
     CONSOLE_URL,
     DEFAULT_API_URL,
@@ -19,4 +21,8 @@ __all__ = [
     "PLUGIN_ID",
     "PLUGIN_NAME",
     "WEBSITE_URL",
+    "KiCadBackend",
+    "SwigBackend",
+    "IpcBackend",
+    "create_backend",
 ]

@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from . import pcb_bridge
+from .backend import (
+    SCOPE_PCB,
+    SCOPE_PROJECT,
+    SCOPE_SCHEMATIC,
+    KiCadBackend,
+    create_backend,
+)
 from .api import CopprApiClient, CopprApiError, format_cache_source, is_cached_job, playground_run_url
 from .auth import AuthError, CopprSession, SessionStatus, SignInCancelled, connection_label, has_cloud_credential
 from .config import (
@@ -984,6 +991,8 @@ if wx is not None:
             parent: Optional[wx.Window],
             *,
             board: Any = None,
+            backend: Optional[KiCadBackend] = None,
+            initial_tab: Optional[int] = None,
             config_path: Optional[Path] = None,
         ) -> None:
             super().__init__(
@@ -993,7 +1002,9 @@ if wx is not None:
                 size=(1060, 735),
             )
             self.SetMinSize((860, 600))
-            self._board = board if board is not None else pcb_bridge.get_active_board()
+            self._backend: KiCadBackend = create_backend(board=board, backend=backend)
+            self._board = getattr(self._backend, "board", board)
+            self._initial_tab = initial_tab
             self._config_path = config_path
             self._config = load_config(config_path)
             self._closed = False
@@ -1070,7 +1081,7 @@ if wx is not None:
             return has_cloud_credential(self._config.auth_mode, self._config.api_key, self._config_path)
 
         def _resolve_project_dir(self, prompt_if_missing: bool = True) -> Optional[Path]:
-            proj = pcb_bridge.get_project_dir(self._board)
+            proj = self._backend.get_project_dir()
             if proj is not None:
                 return proj
             if not prompt_if_missing:
@@ -1131,6 +1142,8 @@ if wx is not None:
             self._notebook.AddPage(self._build_cloud_tab(self._notebook), "Cloud Parts")
             self._notebook.AddPage(self._build_parse_tab(self._notebook), "Parse Datasheet")
             self._notebook.AddPage(self._build_triage_tab(self._notebook), "Pre-Fab Triage")
+            if self._initial_tab is not None and 0 <= int(self._initial_tab) < self._notebook.GetPageCount():
+                self._notebook.SetSelection(int(self._initial_tab))
             root.Add(self._notebook, 1, wx.EXPAND | wx.ALL, 12)
 
             # Clean footer hairline + status bar + Close button
@@ -1150,11 +1163,19 @@ if wx is not None:
             self._status_bar_lbl.SetLabel(escape_wx_label(text))
 
         def _refresh_header_status(self) -> None:
-            proj = pcb_bridge.get_project_dir(self._board)
+            proj = self._backend.get_project_dir()
+            scope_suffix = ""
+            if self._backend.backend_name == "ipc":
+                if self._backend.scope == SCOPE_SCHEMATIC:
+                    scope_suffix = " · Schematic"
+                elif self._backend.scope == SCOPE_PCB:
+                    scope_suffix = " · PCB"
+                elif self._backend.scope == SCOPE_PROJECT:
+                    scope_suffix = " · Project"
             if proj:
-                self._project_pill.set_text(f"Project: {proj.name}")
+                self._project_pill.set_text(f"Project: {proj.name}{scope_suffix}")
             else:
-                self._project_pill.set_text("Project: none open")
+                self._project_pill.set_text(f"Project: none open{scope_suffix}")
             status = CopprSession(self._config_path).status() if self._config.auth_mode == AUTH_MODE_SESSION else None
             label, connected = connection_label(self._config.auth_mode, self._config.api_key, status)
             if connected:
@@ -1294,6 +1315,12 @@ if wx is not None:
             self._add_sym_btn = style_primary_button(wx.Button(tab, label="Add Symbol to Project"))
             self._add_sym_btn.Disable()
             self._add_sym_btn.Bind(wx.EVT_BUTTON, self._on_add_cloud_symbol)
+            self._place_cloud_sym_btn = wx.Button(tab, label="Place on Schematic")
+            self._place_cloud_sym_btn.Disable()
+            self._place_cloud_sym_btn.SetToolTip(
+                "Place the imported symbol directly onto the open KiCad 11 Schematic Editor sheet via IPC."
+            )
+            self._place_cloud_sym_btn.Bind(wx.EVT_BUTTON, self._on_place_cloud_symbol)
             self._place_cloud_fp_btn = wx.Button(tab, label="Place on PCB")
             self._place_cloud_fp_btn.Disable()
             self._place_cloud_fp_btn.SetToolTip(
@@ -1301,6 +1328,7 @@ if wx is not None:
             )
             self._place_cloud_fp_btn.Bind(wx.EVT_BUTTON, self._on_place_cloud_footprint)
             act_row.Add(self._add_sym_btn, 0, wx.RIGHT, 8)
+            act_row.Add(self._place_cloud_sym_btn, 0, wx.RIGHT, 8)
             act_row.Add(self._place_cloud_fp_btn, 0)
             sizer.Add(act_row, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
 
@@ -1368,6 +1396,7 @@ if wx is not None:
                 style_list_row(self._orderables_list, row, tone=semantic_tone_for_status(lc))
 
             self._add_sym_btn.Enable()
+            self._place_cloud_sym_btn.Disable()
             self._place_cloud_fp_btn.Disable()
 
         def _on_lookup_mpn(self, _event: Any) -> None:
@@ -1476,16 +1505,26 @@ if wx is not None:
                 wx.MessageBox(f"Import failed: {exc}", PLUGIN_NAME, wx.OK | wx.ICON_ERROR, parent=self)
                 return
             self._cloud_import_result = res
-            if res.footprint_files and self._board is not None:
+            if res.symbol_ids and self._backend.supports_symbol_placement():
+                self._place_cloud_sym_btn.Enable()
+            else:
+                self._place_cloud_sym_btn.Disable()
+            if res.footprint_files and self._backend.supports_footprint_placement():
                 self._place_cloud_fp_btn.Enable()
             else:
                 self._place_cloud_fp_btn.Disable()
             self._set_status(f"Added {', '.join(res.symbol_ids)} to {res.sym_lib_path}.")
             wx.MessageBox(res.summary_text(), "Symbol Added to Project", wx.OK | wx.ICON_INFORMATION, parent=self)
 
+        def _on_place_cloud_symbol(self, _event: Any) -> None:
+            res = self._cloud_import_result
+            if not res or not res.symbol_ids or not self._backend.supports_symbol_placement():
+                return
+            self._place_symbol_from_import(res, self._selected_part or {})
+
         def _on_place_cloud_footprint(self, _event: Any) -> None:
             res = self._cloud_import_result
-            if not res or not res.footprint_files or not res.fp_lib_dir or self._board is None:
+            if not res or not res.footprint_files or not res.fp_lib_dir or not self._backend.supports_footprint_placement():
                 return
             self._place_footprint_from_import(res, self._selected_part or {})
 
@@ -1604,6 +1643,13 @@ if wx is not None:
             self._import_export_btn.Disable()
             self._import_export_btn.Bind(wx.EVT_BUTTON, self._on_import_job_export)
 
+            self._place_job_sym_btn = wx.Button(tab, label="Place Imported Symbol")
+            self._place_job_sym_btn.Disable()
+            self._place_job_sym_btn.SetToolTip(
+                "Place the imported schematic symbol directly onto the open KiCad 11 Schematic Editor sheet via IPC."
+            )
+            self._place_job_sym_btn.Bind(wx.EVT_BUTTON, self._on_place_job_symbol)
+
             self._place_job_fp_btn = wx.Button(tab, label="Place Imported Footprint")
             self._place_job_fp_btn.Disable()
             self._place_job_fp_btn.Bind(wx.EVT_BUTTON, self._on_place_job_footprint)
@@ -1623,6 +1669,7 @@ if wx is not None:
             self._open_playground_btn.Bind(wx.EVT_BUTTON, self._on_open_job_in_playground)
 
             imp_row.Add(self._import_export_btn, 0, wx.RIGHT, 8)
+            imp_row.Add(self._place_job_sym_btn, 0, wx.RIGHT, 8)
             imp_row.Add(self._place_job_fp_btn, 0, wx.RIGHT, 8)
             imp_row.AddStretchSpacer(1)
             imp_row.Add(self._inspect_job_btn, 0, wx.RIGHT, 8)
@@ -1749,6 +1796,7 @@ if wx is not None:
             self._selected_job_live = None
             self._live_etag = None
             self._job_import_result = None
+            self._place_job_sym_btn.Disable()
             self._place_job_fp_btn.Disable()
             self._inspect_job_btn.Enable(bool(self._selected_job_id))
             self._open_playground_btn.Enable(bool(self._selected_job_id))
@@ -1904,8 +1952,12 @@ if wx is not None:
             def on_ok(res: ImportResult) -> None:
                 self._import_export_btn.Enable()
                 self._job_import_result = res
-                can_place = bool(res.footprint_files and res.fp_lib_dir and self._board is not None)
-                self._place_job_fp_btn.Enable(can_place)
+                can_place_sym = bool(res.symbol_ids and self._backend.supports_symbol_placement())
+                can_place_fp = bool(
+                    res.footprint_files and res.fp_lib_dir and self._backend.supports_footprint_placement()
+                )
+                self._place_job_sym_btn.Enable(can_place_sym)
+                self._place_job_fp_btn.Enable(can_place_fp)
                 self._set_status(f"Imported {res.mpn} into {proj_dir}.")
                 wx.MessageBox(res.summary_text(), "Export Imported", wx.OK | wx.ICON_INFORMATION, parent=self)
 
@@ -1917,11 +1969,42 @@ if wx is not None:
 
             self._run_async("import-export", task, on_ok, on_err)
 
+        def _on_place_job_symbol(self, _event: Any) -> None:
+            res = self._job_import_result
+            if not res or not res.symbol_ids or not self._backend.supports_symbol_placement():
+                return
+            self._place_symbol_from_import(res, self._selected_job or {})
+
         def _on_place_job_footprint(self, _event: Any) -> None:
             res = self._job_import_result
-            if not res or not res.footprint_files or not res.fp_lib_dir or self._board is None:
+            if not res or not res.footprint_files or not res.fp_lib_dir or not self._backend.supports_footprint_placement():
                 return
             self._place_footprint_from_import(res, self._selected_job or {})
+
+        def _place_symbol_from_import(self, res: ImportResult, part_meta: Dict[str, Any]) -> None:
+            if not res.symbol_ids:
+                return
+            first_sym = res.symbol_ids[0]
+            if ":" in first_sym:
+                lib_nick, _, sym_name = first_sym.partition(":")
+            else:
+                lib_nick, sym_name = res.lib_name, first_sym
+            prefix = infer_reference_prefix(part_meta)
+            try:
+                placed = self._backend.place_symbol(
+                    lib_nick,
+                    sym_name,
+                    sym_lib_path=res.sym_lib_path,
+                    ref_prefix=prefix,
+                    value=res.mpn,
+                )
+            except Exception as exc:  # noqa: BLE001
+                wx.MessageBox(f"Could not place symbol: {exc}", PLUGIN_NAME, wx.OK | wx.ICON_ERROR, parent=self)
+                return
+            x_mm, y_mm = placed["position_mm"]
+            self._set_status(
+                f"Placed {placed['reference']} ({placed['symbol']}) on Schematic at ({x_mm:.2f}, {y_mm:.2f}) mm."
+            )
 
         def _place_footprint_from_import(self, res: ImportResult, part_meta: Dict[str, Any]) -> None:
             if not res.fp_lib_dir or not res.footprint_files:
@@ -1929,10 +2012,10 @@ if wx is not None:
             fp_stem = res.footprint_files[0].stem
             prefix = infer_reference_prefix(part_meta)
             try:
-                placed = pcb_bridge.load_and_place_footprint(
-                    self._board,
+                placed = self._backend.load_and_place_footprint(
                     res.fp_lib_dir,
                     fp_stem,
+                    lib_name=res.lib_name,
                     ref_prefix=prefix,
                     value=res.mpn,
                 )
@@ -2045,7 +2128,7 @@ if wx is not None:
 
             # Focus & Hosted Coppr Page button row
             focus_row = wx.BoxSizer(wx.HORIZONTAL)
-            self._focus_ref_btn = style_primary_button(wx.Button(tab, label="Focus Component in PCB"))
+            self._focus_ref_btn = style_primary_button(wx.Button(tab, label=self._backend.focus_button_label()))
             self._focus_ref_btn.Disable()
             self._focus_ref_btn.Bind(wx.EVT_BUTTON, self._on_focus_selected_refdes)
             self._open_hosted_btn = style_primary_button(wx.Button(tab, label="Open Hosted Coppr Page"))
@@ -2161,6 +2244,20 @@ if wx is not None:
                 return None
             return self._visible_findings[idx]
 
+        def _focus_target_mode(self) -> str:
+            if self._backend.has_active_pcb() and self._backend.has_active_schematic():
+                return "both"
+            return "auto"
+
+        def _focus_status_suffix(self) -> str:
+            has_pcb = self._backend.has_active_pcb()
+            has_sch = self._backend.has_active_schematic()
+            if has_pcb and has_sch:
+                return "KiCad (Schematic & PCB)"
+            if has_sch:
+                return "Schematic Editor"
+            return "PCB Editor"
+
         def _on_select_triage_finding(self, _event: Any) -> None:
             finding = self._selected_finding()
             if finding is None:
@@ -2168,24 +2265,27 @@ if wx is not None:
                 return
             self._triage_detail_txt.SetValue(format_finding_details(finding))
             self._triage_detail_txt.ShowPosition(0)
-            self._focus_ref_btn.Enable(bool(finding.refdes and self._board is not None))
+            has_doc = self._backend.has_active_document()
+            self._focus_ref_btn.Enable(bool(finding.refdes and has_doc))
 
-            # Clicking a finding with a refdes highlights it immediately when a board is open
-            if finding.refdes and self._board is not None:
+            # Clicking a finding with a refdes highlights it immediately when a document is open
+            if finding.refdes and has_doc:
+                target_mode = self._focus_target_mode()
                 for ref in finding.refdes:
-                    if pcb_bridge.focus_reference(self._board, ref):
-                        self._set_status(f"Focused {ref} in PCB Editor.")
+                    if self._backend.focus_reference(ref, target=target_mode):
+                        self._set_status(f"Focused {ref} in {self._focus_status_suffix()}.")
                         break
 
         def _on_focus_selected_refdes(self, _event: Any) -> None:
             finding = self._selected_finding()
-            if finding is None or not finding.refdes or self._board is None:
+            if finding is None or not finding.refdes or not self._backend.has_active_document():
                 return
+            target_mode = self._focus_target_mode()
             for ref in finding.refdes:
-                if pcb_bridge.focus_reference(self._board, ref):
-                    self._set_status(f"Focused {ref} in PCB Editor.")
+                if self._backend.focus_reference(ref, target=target_mode):
+                    self._set_status(f"Focused {ref} in {self._focus_status_suffix()}.")
                     return
-            self._set_status(f"None of {', '.join(finding.refdes)} found on the open board.")
+            self._set_status(f"None of {', '.join(finding.refdes)} found in the open KiCad document.")
 
         def _on_open_hosted_page(self, _event: Any) -> None:
             if self._triage_report and self._triage_report.hosted_report_url:
@@ -2205,8 +2305,8 @@ if wx is not None:
                 )
                 return
 
-            active_board_path = pcb_bridge.get_active_board_path(self._board)
-            board_dirty = pcb_bridge.is_board_modified(self._board)
+            active_board_path = self._backend.get_active_board_path()
+            board_dirty = self._backend.is_board_modified()
             boards = discover_project_boards(proj_dir, active_board=active_board_path)
             if not boards:
                 wx.MessageBox(
@@ -2230,7 +2330,7 @@ if wx is not None:
                 selection = confirm_dlg.get_selection()
 
             if selection["save_board_first"]:
-                ok, detail = pcb_bridge.save_active_board(self._board)
+                ok, detail = self._backend.save_active_board()
                 if not ok:
                     wx.MessageBox(
                         f"Review cancelled because the open board could not be saved:\n\n{detail}",

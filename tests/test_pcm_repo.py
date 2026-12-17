@@ -169,8 +169,9 @@ class BuildPcmRepoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pkg_a = build_pcm.build_pcm(Path(tmp) / "pkg_a")
             pkg_b = build_pcm.build_pcm(Path(tmp) / "pkg_b")
-            self.assertEqual(pkg_a["version"], "1.3.0")
-            self.assertEqual(pkg_b["version"], "1.3.0")
+            self.assertEqual(pkg_a["version"], "2.0.0")
+            self.assertEqual(pkg_b["version"], "2.0.0")
+            self.assertEqual(pkg_a["runtime"], "ipc")
             self.assertRegex(pkg_a["download_sha256"], r"^[a-f0-9]{64}$")
             self.assertEqual(pkg_a["download_sha256"], pkg_b["download_sha256"])
             self.assertEqual(pkg_a["download_size"], pkg_b["download_size"])
@@ -178,6 +179,7 @@ class BuildPcmRepoTests(unittest.TestCase):
             self.assertGreater(pkg_a["download_size"], 5000)
             self.assertGreater(pkg_a["install_size"], pkg_a["download_size"])
 
+            # Frozen v1.3.0 PCM registry remains untouched while MR !789 is open
             repo_out = Path(tmp) / "repo"
             build_pcm_repo.build_pcm_repo(repo_out)
             packages_doc = json.loads((repo_out / "packages.json").read_text(encoding="utf-8"))

@@ -46,6 +46,11 @@ _KICAD_VERSION_RE = re.compile(r"^\d{1,2}(\.\d{1,2}(\.\d{1,2})?)?$")
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
 _PACKAGE_TYPES = frozenset({"plugin", "library", "colortheme"})
 _VERSION_STATUSES = frozenset({"stable", "testing", "development", "deprecated"})
+_VERSION_RUNTIMES = frozenset({"swig", "ipc"})
+_SUPPORTED_PACKAGE_SCHEMAS = frozenset({
+    "https://go.kicad.org/pcm/schemas/v1",
+    "https://go.kicad.org/pcm/schemas/v2",
+})
 _REQUIRED_PACKAGE_FIELDS = (
     "name",
     "description",
@@ -179,6 +184,19 @@ def _validate_package_metadata(meta_path: Path, expected_identifier: str) -> dic
                 f"{meta_path} versions[{idx}] invalid kicad_version {kicad_ver!r}"
             )
 
+        kicad_ver_max = ver.get("kicad_version_max")
+        if kicad_ver_max is not None:
+            if not isinstance(kicad_ver_max, str) or not _KICAD_VERSION_RE.fullmatch(kicad_ver_max):
+                raise ValueError(
+                    f"{meta_path} versions[{idx}] invalid kicad_version_max {kicad_ver_max!r}"
+                )
+
+        runtime = ver.get("runtime")
+        if runtime is not None and runtime not in _VERSION_RUNTIMES:
+            raise ValueError(
+                f"{meta_path} versions[{idx}] invalid runtime {runtime!r}"
+            )
+
         download_url = ver.get("download_url")
         if not isinstance(download_url, str) or not download_url.startswith("https://"):
             raise ValueError(
@@ -308,10 +326,13 @@ def build_pcm_repo(
     packages_time_utc = _format_utc(packages_ts)
     resources_time_utc = _format_utc(resources_ts)
 
-    # 1. packages.json — matches KiCad's official PackageArray schema (pcm.v1.schema.json)
+    # 1. packages.json — matches KiCad's official PackageArray schema (pcm.v1 / pcm.v2)
     packages_list = []
     for _, _, meta, _, _ in discovered:
         pkg = dict(meta)
+        pkg_schema = pkg.get("$schema")
+        if pkg_schema is not None and pkg_schema not in _SUPPORTED_PACKAGE_SCHEMAS:
+            raise ValueError(f"Unsupported package $schema {pkg_schema!r}")
         pkg.setdefault("$schema", PACKAGE_SCHEMA_URL)
         packages_list.append(pkg)
     packages_doc = {"packages": packages_list}

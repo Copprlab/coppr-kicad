@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from . import pcb_bridge
+from .backend import SwigBackend
 from .version import PLUGIN_CATEGORY, PLUGIN_DESCRIPTION, PLUGIN_NAME
 
 try:
@@ -61,7 +62,8 @@ class CopprKiCadPlugin(_BaseActionPlugin):
         parent = _find_pcbnew_frame()
         try:
             board = pcb_bridge.get_active_board()
-            with CopprDialog(parent, board=board) as dlg:
+            backend = SwigBackend(board=board)
+            with CopprDialog(parent, board=board, backend=backend) as dlg:
                 dlg.ShowModal()
         except Exception as exc:  # noqa: BLE001
             wx.MessageBox(

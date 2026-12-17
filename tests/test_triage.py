@@ -165,7 +165,8 @@ class TriageAndPackagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             stats = build_pcm(Path(tmp))
             self.assertTrue(Path(stats["zip_path"]).is_file())
-            self.assertEqual(stats["version"], "1.3.0")
+            self.assertEqual(stats["version"], "2.0.0")
+            self.assertEqual(stats["runtime"], "ipc")
             self.assertEqual(len(stats["download_sha256"]), 64)
             self.assertGreater(stats["download_size"], 5000)
             self.assertGreater(stats["install_size"], stats["download_size"])
@@ -294,8 +295,11 @@ class TriageAndPackagingTests(unittest.TestCase):
         self.assertEqual(reg_icon.read_bytes(), res_icon.read_bytes())
 
         required_top = ("name", "description", "description_full", "identifier", "type", "author", "license", "resources", "versions")
-        for label, meta in (("archive", archive_meta), ("registry", reg_meta)):
-            self.assertEqual(meta["$schema"], "https://go.kicad.org/pcm/schemas/v1")
+        for label, meta, expected_schema in (
+            ("archive", archive_meta, "https://go.kicad.org/pcm/schemas/v2"),
+            ("registry", reg_meta, "https://go.kicad.org/pcm/schemas/v1"),
+        ):
+            self.assertEqual(meta["$schema"], expected_schema)
             for key in required_top:
                 self.assertIn(key, meta, f"{label} metadata missing {key}")
             self.assertRegex(meta["identifier"], r"^[a-zA-Z][-a-zA-Z0-9.]{0,98}[a-zA-Z0-9]$")
@@ -313,15 +317,18 @@ class TriageAndPackagingTests(unittest.TestCase):
 
         # Archive metadata must NOT contain download_* or install_size
         v_arch = archive_meta["versions"][0]
-        self.assertEqual(v_arch["version"], "1.3.0")
+        self.assertEqual(v_arch["version"], "2.0.0")
+        self.assertEqual(v_arch["kicad_version"], "11.0")
+        self.assertEqual(v_arch["runtime"], "ipc")
         for forbidden in ("download_url", "download_sha256", "download_size", "install_size"):
             self.assertNotIn(forbidden, v_arch)
 
-        # Deterministic build_pcm() output produces a valid PCM zip
+        # Deterministic build_pcm() output produces a valid PCM v2 IPC zip
         with tempfile.TemporaryDirectory() as tmp:
             built_a = build_pcm(Path(tmp) / "a")
             built_b = build_pcm(Path(tmp) / "b")
-        self.assertEqual(built_a["version"], "1.3.0")
+        self.assertEqual(built_a["version"], "2.0.0")
+        self.assertEqual(built_a["runtime"], "ipc")
         self.assertRegex(built_a["download_sha256"], r"^[a-f0-9]{64}$")
         self.assertEqual(built_a["download_sha256"], built_b["download_sha256"])
         self.assertEqual(built_a["download_size"], built_b["download_size"])

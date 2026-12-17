@@ -1,0 +1,12 @@
+# KiCad 11+ IPC API plugin dependencies (installed by KiCad's API_PLUGIN_MANAGER
+# into python-environments/com.copprlab.kicad via `pip install --only-binary :all:`).
+#
+# - kicad-python: Official KiCad IPC bindings (`kipy`). 0.9.3 is the latest PyPI
+#   release during KiCad 11.0.0-rc1; 0.10.0+ (KiCad 11 GA) enables native
+#   PlaceSymbolFromLibrary / PlaceFootprintFromLibrary / GetDocumentModifiedState /
+#   FocusOnItems wrappers automatically when installed.
+# - wxPython: Native desktop UI shared with Coppr v1.x. Verified on KiCad 11.0.0-rc1
+#   Windows bundled Python 3.14.9 (`wxpython-4.4.0-cp314-cp314-win_amd64.whl`),
+#   macOS (cp311-cp315), and modern Linux (`manylinux_2_39_x86_64`, glibc >= 2.39).
+kicad-python>=0.9.3,<2.0
+wxPython>=4.2.5,<5.0

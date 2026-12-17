@@ -1,0 +1,103 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v2",
+  "name": "Coppr for KiCad",
+  "description": "Pull verified parts from Coppr Cloud, parse datasheets with 481 checks, and run Cloud or local Pre-Fab PCB Reviews",
+  "description_full": "Coppr for KiCad connects KiCad 8, 9, 10 (SWIG ActionPlugin v1.3.x) and KiCad 11+ (IPC API v2.0.0 across Schematic Editor, PCB Editor, and Project Manager) directly to Coppr Cloud, the Coppr Parser API, and the Coppr PCB Review API.\n\nFeatures:\n- Multi-Scope KiCad 11 IPC Support (v2.0.0): Launch Coppr from Schematic Editor, PCB Editor, or Project Manager, place verified schematic symbols and PCB footprints live, and cross-probe review findings across both Schematic and PCB editors.\n- Sign in with Coppr or API Key: Authenticate via browser loopback Sign in with Coppr (or reuse an existing Coppr Desktop / CLI session) with automatic token renewal and organization billing headers, or connect with a cpr_... API key.\n- Cloud Parts: Look up verified electronic components by MPN or search by category, inspect source-cited specs, pins, and orderables, and add clean schematic symbols directly to your KiCad project library (and live schematic sheet in KiCad 11).\n- Parse Datasheet & Split-Pane Inspector: Upload a local PDF or submit a manufacturer datasheet URL to the 5-stage Coppr Parser pipeline (481 deterministic verification checks), monitor live progress, $0.00 cached hits, and model-free parse cost, inspect datasheet pages side-by-side with copper bounding-box citations, live KiCad symbol and PCB footprint previews, org-scoped overrides, and 481-check verification drawers, jump to the web Playground, and import verified symbols and footprints directly into your project.\n- Pre-Fab Triage & Cloud PCB Review: Run full or fast deterministic PCB design reviews directly on Coppr Cloud (zero local CLI required!) or offline with the local Coppr CLI — with pre-review save guard, multi-board scoping, BOM variant selection (including BOM CSV files selected outside the active board folder), Tier 1-4 source-cited findings with measured vs. limit evidence, click-to-focus in Schematic & PCB Editor, and one-click hosted Coppr Page reports.",
+  "identifier": "com.copprlab.kicad",
+  "type": "plugin",
+  "author": {
+    "name": "Coppr",
+    "contact": {
+      "web": "https://copprlab.com",
+      "email": "support@copprlab.com"
+    }
+  },
+  "maintainer": {
+    "name": "Coppr",
+    "contact": {
+      "web": "https://copprlab.com",
+      "email": "support@copprlab.com"
+    }
+  },
+  "license": "MIT",
+  "resources": {
+    "homepage": "https://copprlab.com",
+    "repository": "https://github.com/Copprlab/coppr-kicad"
+  },
+  "tags": [
+    "parts",
+    "datasheet",
+    "verification",
+    "triage",
+    "review",
+    "library",
+    "kicad"
+  ],
+  "versions": [
+    {
+      "version": "2.0.0",
+      "status": "stable",
+      "kicad_version": "11.0",
+      "runtime": "ipc",
+      "download_sha256": "66de883404daa01d09aaa2bca180f973c9267b2f02af4f8d200d4f77f6f566bc",
+      "download_size": 178871,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v2.0.0/coppr-kicad-2.0.0-pcm.zip",
+      "install_size": 671711
+    },
+    {
+      "version": "1.3.0",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "kicad_version_max": "10.99",
+      "runtime": "swig",
+      "download_sha256": "3fc53a269b4b8ffd57cfda2e7bbd5e6b422ac06e3fade40f3fa10dce90db5974",
+      "download_size": 155874,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.3.0/coppr-kicad-1.3.0-pcm.zip",
+      "install_size": 575212
+    },
+    {
+      "version": "1.2.1",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "kicad_version_max": "10.99",
+      "runtime": "swig",
+      "download_sha256": "d3b32bb3985da2f4bb9dd894889b617e71529b14327e35fd9f07e628b14a1213",
+      "download_size": 119096,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.1/coppr-kicad-1.2.1-pcm.zip",
+      "install_size": 464024
+    },
+    {
+      "version": "1.2.0",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "kicad_version_max": "10.99",
+      "runtime": "swig",
+      "download_sha256": "3687f54e3661f1b5ba7f9522a4100bd8f7fc0cc91520b5793ddb09ab680f94d9",
+      "download_size": 87570,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.2.0/coppr-kicad-1.2.0-pcm.zip",
+      "install_size": 323686
+    },
+    {
+      "version": "1.1.0",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "kicad_version_max": "10.99",
+      "runtime": "swig",
+      "download_sha256": "bb1c6812ce3eeb98d47797ea43cffcf197b6e327a88a07a9662281b67ba6e0b0",
+      "download_size": 58492,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.1.0/coppr-kicad-1.1.0-pcm.zip",
+      "install_size": 202668
+    },
+    {
+      "version": "1.0.0",
+      "status": "stable",
+      "kicad_version": "8.0",
+      "kicad_version_max": "10.99",
+      "runtime": "swig",
+      "download_sha256": "3146eb60e9b750b8ed82f9f575dfc8c8d3c44800823df1e015f17bcbc00860bb",
+      "download_size": 50914,
+      "download_url": "https://github.com/Copprlab/coppr-kicad/releases/download/v1.0.0/coppr-kicad-1.0.0-pcm.zip",
+      "install_size": 171459
+    }
+  ]
+}
